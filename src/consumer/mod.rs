@@ -1669,24 +1669,45 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn sends_to_a_failing_dead_letter_topic_are_paused() {
+    async fn refused_dead_letter_does_not_stop_the_others() {
         let client = crate::test_utils::new_pulsar().await;
-        let topic = format!("dead_letter_pause_{}", rand::random::<u32>());
+        let topic = format!("dead_letter_refused_message_{}", rand::random::<u32>());
+        let dead_letter_topic = format!("{topic}_dlq");
         let messages = [test_data(&topic, 0), test_data(&"x".repeat(5000), 1)];
-        refuse_large_messages(&client, &format!("{topic}_dlq"), &messages[1]).await;
+        refuse_large_messages(&client, &dead_letter_topic, &messages[1]).await;
+        let mut dead_letters: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(&dead_letter_topic)
+            .with_subscription("dead_letters")
+            .build()
+            .await
+            .unwrap();
 
-        // without a nack delay, only the pause limits the attempts
+        // without a nack delay, only the delay after a failure limits the attempts
         let mut consumer =
             nack_batch_to_dead_letters(&client, &topic, &messages, Duration::ZERO).await;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut failures = 0;
-        while let Ok(received) =
-            tokio::time::timeout(deadline - Instant::now(), consumer.next()).await
-        {
-            assert!(received.unwrap().is_err(), "the batch is a dead letter");
-            failures += 1;
+        for msg in 2..5 {
+            let receipt = client.send(&topic, &test_data(&topic, msg)).await.unwrap();
+            receipt.await.unwrap();
         }
+
+        let end = tokio::time::sleep(Duration::from_secs(4));
+        futures::pin_mut!(end);
+        let mut failures = 0;
+        let mut moved = std::collections::BTreeSet::new();
+        loop {
+            tokio::select! {
+                received = consumer.next() => match received.unwrap() {
+                    Ok(msg) => consumer.nack(&msg).await.unwrap(),
+                    Err(_) => failures += 1,
+                },
+                msg = dead_letters.next() => {
+                    moved.insert(msg.unwrap().unwrap().deserialize().unwrap().msg);
+                }
+                _ = &mut end => break,
+            }
+        }
+        assert!(moved.is_superset(&(2..5).collect()), "moved {moved:?}");
         // after 0, 1 and 3 seconds
         assert!((2..=3).contains(&failures), "{failures} attempts");
     }

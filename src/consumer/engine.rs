@@ -28,7 +28,7 @@ use crate::{
         },
         options::ConsumerOptions,
     },
-    error::{ConnectionError, ConsumerError},
+    error::{ConnectionError, ConsumerError, ProducerError},
     message::{
         proto::{command_subscribe::SubType, MessageIdData},
         Message as RawMessage,
@@ -138,11 +138,38 @@ impl DeadLetterPause {
             .filter(|remaining| !remaining.is_zero())
     }
 
-    fn send_failed(&mut self, now: Instant) {
-        let pause = DEAD_LETTER_PAUSE.saturating_mul(2u32.saturating_pow(self.failures));
-        self.until = Some(now + pause.min(MAX_DEAD_LETTER_PAUSE));
+    /// Returns the delay before the next attempt for the entry that failed. It also doubles with
+    /// each of the `attempts` that this entry had before.
+    fn send_failed(&mut self, error: &Error, attempts: u32, now: Instant) -> Duration {
+        let delay = dead_letter_backoff(attempts);
+        if is_message_refused(error) {
+            // the topic works: a pause would only stop the other dead letters
+            *self = Self::default();
+            return delay;
+        }
+        let pause = dead_letter_backoff(self.failures);
+        self.until = Some(now + pause);
         self.failures = self.failures.saturating_add(1);
+        // the other dead letters go first after the pause, in case only this entry fails
+        delay.max(2 * pause)
     }
+}
+
+fn dead_letter_backoff(failures: u32) -> Duration {
+    DEAD_LETTER_PAUSE
+        .saturating_mul(2u32.saturating_pow(failures))
+        .min(MAX_DEAD_LETTER_PAUSE)
+}
+
+/// Whether the broker answered that it does not take this message, for example because it is
+/// larger than the limit of the topic.
+fn is_message_refused(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Producer(ProducerError::Connection(
+            ConnectionError::UnexpectedResponse(_)
+        ))
+    )
 }
 
 pub struct ConsumerEngine<Exe: Executor> {
@@ -669,16 +696,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         self.dispatch_negative_ack(message_id, schedule).await;
     }
 
-    /// Asks for an entry again that could not go to the dead letter topic, after the nack delay
-    /// and not before the end of the pause.
-    async fn postpone_dead_letter(&mut self, entry_id: MessageIdData, redelivery_count: u32) {
+    /// Asks for an entry again that did not go to the dead letter topic, after the nack delay and
+    /// not before `min_delay`.
+    async fn postpone_dead_letter(
+        &mut self,
+        entry_id: MessageIdData,
+        redelivery_count: u32,
+        min_delay: Duration,
+    ) {
         self.remove_entry_from_unacked(&entry_id);
 
-        let now = Instant::now();
-        let pause = self.dead_letter_pause.remaining(now).unwrap_or_default();
         let tracker = self.ensure_negative_ack_tracker();
-        let delay = tracker.select_delay(Some(redelivery_count)).max(pause);
-        let schedule = tracker.schedule_after(entry_id.clone(), delay, now);
+        let delay = tracker.select_delay(Some(redelivery_count)).max(min_delay);
+        let schedule = tracker.schedule_after(entry_id.clone(), delay, Instant::now());
         self.dispatch_negative_ack(entry_id, schedule).await;
     }
 
@@ -940,12 +970,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         if let (Some(redelivery_count), Some(dead_letter_policy)) =
             (message.redelivery_count, &self.dead_letter_policy)
         {
-            if redelivery_count as usize >= dead_letter_policy.max_redeliver_count
-                && self.dead_letter_pause.remaining(Instant::now()).is_some()
-            {
-                self.postpone_dead_letter(message.message_id, redelivery_count)
-                    .await;
-                return Ok(());
+            if redelivery_count as usize >= dead_letter_policy.max_redeliver_count {
+                if let Some(pause) = self.dead_letter_pause.remaining(Instant::now()) {
+                    self.postpone_dead_letter(message.message_id, redelivery_count, pause)
+                        .await;
+                    return Ok(());
+                }
             }
         }
 
@@ -1058,6 +1088,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 (Some(redelivery_count), Some(dead_letter_policy))
                     if redelivery_count as usize >= dead_letter_policy.max_redeliver_count =>
                 {
+                    let attempts =
+                        (redelivery_count as usize - dead_letter_policy.max_redeliver_count) as u32;
                     // Send message to Dead Letter Topic, the original topic keeps it until then
                     let Payload { data, metadata } = payload;
                     let mut properties = metadata
@@ -1107,8 +1139,11 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     };
                     if let Err(e) = sent {
                         // try the whole entry again later
-                        self.dead_letter_pause.send_failed(Instant::now());
-                        self.postpone_dead_letter(entry_id, redelivery_count).await;
+                        let delay =
+                            self.dead_letter_pause
+                                .send_failed(&e, attempts, Instant::now());
+                        self.postpone_dead_letter(entry_id, redelivery_count, delay)
+                            .await;
                         return Err(e);
                     }
                     dead_lettered = true;
@@ -1591,19 +1626,37 @@ mod tests {
 
     #[test]
     fn dead_letter_pause_doubles_up_to_its_limit() {
+        let error = Error::Connection(ConnectionError::Disconnected);
         let now = Instant::now();
         let mut pause = DeadLetterPause::default();
         assert_eq!(pause.remaining(now), None);
 
         for expected in [1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
-            pause.send_failed(now);
-            assert_eq!(pause.remaining(now), Some(Duration::from_secs(expected)));
-            assert_eq!(pause.remaining(now + Duration::from_secs(expected)), None);
+            let expected = Duration::from_secs(expected);
+            // the entry that failed waits longer than the others
+            assert_eq!(pause.send_failed(&error, 0, now), 2 * expected);
+            assert_eq!(pause.remaining(now), Some(expected));
+            assert_eq!(pause.remaining(now + expected), None);
         }
 
         pause.failures = u32::MAX;
-        pause.send_failed(now);
+        pause.send_failed(&error, u32::MAX, now);
         assert_eq!(pause.remaining(now), Some(MAX_DEAD_LETTER_PAUSE));
+    }
+
+    #[test]
+    fn refused_message_does_not_pause_the_other_dead_letters() {
+        let refused = ConnectionError::UnexpectedResponse("send_error".to_string());
+        let refused = Error::Producer(ProducerError::Connection(refused));
+        let now = Instant::now();
+        let mut pause = DeadLetterPause::default();
+        pause.send_failed(&Error::Connection(ConnectionError::Disconnected), 0, now);
+
+        for (attempts, expected) in [(0, 1), (1, 2), (2, 4), (8, 256), (9, 300), (u32::MAX, 300)] {
+            let delay = pause.send_failed(&refused, attempts, now);
+            assert_eq!(delay, Duration::from_secs(expected));
+            assert_eq!(pause.remaining(now), None);
+        }
     }
 
     #[test]
