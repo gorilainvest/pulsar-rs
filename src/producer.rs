@@ -980,8 +980,7 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 }
             }
             // Re-create in the background: waiting for it can time out, while cancelling it
-            // midway could leave the connection manager waiting forever on a half-created
-            // connection.
+            // midway could leave pending messages that no task resends.
             let epoch = self.pending.lock().unwrap().epoch;
             drop(state);
             let reconnected = self.spawn_reconnect(epoch)?;
