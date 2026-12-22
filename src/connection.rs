@@ -1180,6 +1180,9 @@ impl<Exe: Executor> Connection<Exe> {
                         root_store.add(certificate.clone())?;
                     }
 
+                    // the replacement asks each caller for a crypto provider, `builder` takes the
+                    // one of the process or of the cargo feature
+                    #[allow(deprecated)]
                     let config = rustls::ClientConfig::builder()
                         .with_root_certificates(root_store)
                         .with_no_client_auth();
