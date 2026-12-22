@@ -384,11 +384,11 @@ impl<T: 'static + DeserializeMessage, Exe: Executor> Stream for MultiTopicConsum
                         topics_to_remove.push(topic.clone());
                     }
                     Poll::Ready(Some(Err(e))) => {
-                        error!(
-                            "Unexpected error consuming from pulsar topic {}: {}",
-                            topic, e
-                        );
-                        topics_to_remove.push(topic.clone());
+                        // The consumer still works, for example after a failed dead letter. If it
+                        // does not, its stream ends after the error.
+                        error!("Error consuming from pulsar topic {}: {}", topic, e);
+                        // only a pending stream wakes this task for its next message
+                        cx.waker().wake_by_ref();
                     }
                 }
             } else {
