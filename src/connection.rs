@@ -580,6 +580,22 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         .await
     }
 
+    /// Closes a producer without waiting for the answer of the broker.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub(crate) fn abandon_producer(&self, producer_id: u64) {
+        let request_id = self.request_id.get();
+        // registered, so that the receiver does not keep the answer
+        let (resolver, _) = oneshot::channel();
+        let key = RequestKey::RequestId(request_id);
+        // if one of these fails, the connection is closed and the producer with it
+        let _ = self
+            .registrations
+            .unbounded_send(Register::Request { key, resolver });
+        let _ = self
+            .control_tx
+            .try_send(messages::close_producer(producer_id, request_id));
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close_producer(
         &self,

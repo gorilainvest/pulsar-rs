@@ -201,6 +201,22 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
     Ok(messages)
 }
 
+/// Closes a producer if its creation is dropped before the end, for example by a timeout: the broker
+/// would create it anyway, and keep it until the connection closes.
+struct CreationGuard<Exe: Executor> {
+    connection: Arc<Connection<Exe>>,
+    producer_id: u64,
+    finished: bool,
+}
+
+impl<Exe: Executor> Drop for CreationGuard<Exe> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.connection.sender().abandon_producer(self.producer_id);
+        }
+    }
+}
+
 pub async fn retry_create_producer<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
@@ -221,6 +237,11 @@ pub async fn retry_create_producer<Exe: Executor>(
             connection.id(),
             addr.url,
         );
+        let mut guard = CreationGuard {
+            connection: connection.clone(),
+            producer_id,
+            finished: false,
+        };
         match connection
             .sender()
             .create_producer(
@@ -279,9 +300,11 @@ pub async fn retry_create_producer<Exe: Executor>(
                         current_retries + 1,
                     );
                 }
+                guard.finished = true;
                 return Ok((partial_success.producer_name, schema_version));
             }
             Err(err) => {
+                guard.finished = true;
                 handle_retry_error(
                     client,
                     connection,
