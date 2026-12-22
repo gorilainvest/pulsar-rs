@@ -1856,6 +1856,67 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
+    async fn failed_dead_letter_does_not_stop_a_topic_of_a_multi_topic_consumer() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("multi_topic_dead_letter_{}", rand::random::<u32>());
+        let other_topic = format!("{topic}_other");
+        let dead_letter_topic = format!("{topic}_dlq");
+        let large = test_data(&"x".repeat(5000), 0);
+        refuse_large_messages(&client, &dead_letter_topic, &large).await;
+        let send = |topic: String, msg: TestData| {
+            let client = client.clone();
+            async move { client.send(topic, &msg).await.unwrap().await.unwrap() }
+        };
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topics([&topic, &other_topic])
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Shared)
+            .with_dead_letter_policy(DeadLetterPolicy {
+                max_redeliver_count: 1,
+                dead_letter_topic,
+            })
+            .with_nack_redelivery_delay(Duration::ZERO)
+            .build()
+            .await
+            .unwrap();
+
+        send(topic.clone(), test_data(&topic, 1)).await;
+        let received_before = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        send(topic.clone(), large).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        consumer.nack(&msg).await.unwrap();
+
+        // the dead letter fails after 0, 1 and 3 seconds
+        for i in 2..22 {
+            let topic = if i % 2 == 0 { &topic } else { &other_topic };
+            send(topic.clone(), test_data(topic, i)).await;
+            let sent_at = Instant::now();
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, i);
+            // the end of the timeout also polls the consumer: a missed wake shows only as a delay
+            let delay = sent_at.elapsed();
+            assert!(delay < DEFAULT_RECV_TIMEOUT / 2, "received after {delay:?}");
+            consumer.ack(&msg).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        consumer.ack(&received_before).await.unwrap();
+        // only the refused message is left
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 1).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn dead_letter_topic_that_refuses_producers_does_not_stop_the_consumer() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
