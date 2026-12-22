@@ -1153,6 +1153,156 @@ mod tests {
         }
     }
 
+    /// Produces `count` messages, numbered from 0, to a new topic.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn topic_with_messages(
+        client: &Pulsar<TokioExecutor>,
+        prefix: &str,
+        count: u32,
+        batch_size: Option<u32>,
+    ) -> String {
+        let topic = format!("{prefix}_{}", rand::random::<u32>());
+        let mut producer = client
+            .producer()
+            .with_topic(&topic)
+            .with_options(crate::ProducerOptions {
+                batch_size,
+                block_queue_if_full: true,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut receipts = Vec::new();
+        for msg in 0..count {
+            let message = test_data(&topic, msg);
+            receipts.push(producer.send_non_blocking(&message).await.unwrap());
+        }
+        if batch_size.is_some() {
+            producer.send_batch().await.unwrap();
+        }
+        futures::future::try_join_all(receipts).await.unwrap();
+        topic
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn new_consumer(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        sub_type: SubType,
+        receiver_queue_size: u32,
+        unacked_resend_delay: Option<Duration>,
+    ) -> Consumer<TestData, TokioExecutor> {
+        client
+            .consumer()
+            .with_topic(topic)
+            .with_subscription("sub")
+            .with_subscription_type(sub_type)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_receiver_queue_size(receiver_queue_size)
+                    .with_initial_position(InitialPosition::Earliest),
+            )
+            .with_unacked_message_resend_delay(unacked_resend_delay)
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// Waits until the broker reports `expected` for a field of the subscription's stats.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn wait_for_stat(
+        topic: &str,
+        stat: impl Fn(&serde_json::Value) -> Option<u64>,
+        expected: u64,
+    ) {
+        let mut last = None;
+        for _ in 0..50 {
+            last = stat(&crate::test_utils::subscription_stats(topic, "sub").await);
+            if last == Some(expected) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the broker still reports {last:?} after 5 s, expected {expected}");
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn dropped_consumer_with_unacked_resend_delay_leaves_the_broker() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "dropped_resend_delay", 5, None).await;
+
+        let delay = Some(Duration::from_secs(60));
+        let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 1000, delay).await;
+        for _ in 0..5 {
+            recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+        }
+        drop(consumer);
+        wait_for_stat(&topic, |s| Some(s["consumers"].as_array()?.len() as u64), 0).await;
+
+        // the unacked messages are available again, without waiting for the delay
+        let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 1000, delay).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(msg.deserialize().unwrap().msg, 0);
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn resend_ticker_stops_with_the_dropped_consumer() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("resend_ticker_{}", rand::random::<u32>());
+        let tasks = || {
+            tokio::runtime::Handle::current()
+                .metrics()
+                .num_alive_tasks()
+        };
+
+        // the first consumer opens the connection, whose tasks stay
+        drop(new_consumer(&client, &topic, SubType::Exclusive, 1000, None).await);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let before = tasks();
+
+        let delay = Some(Duration::from_secs(60));
+        for _ in 0..5 {
+            drop(new_consumer(&client, &topic, SubType::Shared, 1000, delay).await);
+        }
+        for _ in 0..50 {
+            if tasks() <= before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "{} tasks still run 5 s after the consumers were dropped, {before} before",
+            tasks()
+        );
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",

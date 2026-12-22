@@ -53,3 +53,13 @@ pub(crate) async fn unload_topic(tenant: &str, namespace: &str, topic_name: &str
     let response = reqwest::Client::new().put(url).send().await.unwrap();
     assert!(response.status().is_success());
 }
+
+/// Stats of a subscription, as the broker sees them.
+#[cfg(test)]
+pub(crate) async fn subscription_stats(topic_name: &str, subscription: &str) -> serde_json::Value {
+    let url =
+        format!("http://127.0.0.1:8080/admin/v2/persistent/public/default/{topic_name}/stats");
+    let body = reqwest::get(url).await.unwrap().bytes().await.unwrap();
+    let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    stats["subscriptions"][subscription].clone()
+}
