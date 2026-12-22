@@ -31,12 +31,16 @@ pub(crate) enum InternalEngineEvent<Exe: Executor> {
 }
 
 pub(crate) enum InternalEngineMessage<Exe: Executor> {
+    /// the application took the message from the receive queue: its resend delay starts
+    Received(MessageIdData),
     Ack(MessageIdData, bool),
     Nack(MessageIdData, Option<u32>),
     NegativeAckRedelivery,
     UnackedRedelivery,
     GetConnection(oneshot::Sender<Arc<Connection<Exe>>>),
     ClearNegativeAcks,
+    /// the receive queue took the last message of the current entry
+    EntryDelivered,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

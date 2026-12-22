@@ -324,6 +324,12 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
             Poll::Ready(Some(Ok((id, payload, redelivery_count)))) => {
                 self.last_message_received = Some(Utc::now());
                 self.messages_received += 1;
+                if self.config.unacked_message_redelivery_delay.is_some() {
+                    // fails only once the engine stopped, and then nothing is sent again
+                    let _ = self
+                        .engine_tx
+                        .unbounded_send(InternalEngineMessage::Received(id.clone()));
+                }
                 Poll::Ready(Some(Ok(self.create_message(id, payload, redelivery_count))))
             }
             Poll::Ready(Some(Err(e))) => {

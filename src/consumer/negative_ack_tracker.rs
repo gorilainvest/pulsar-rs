@@ -244,6 +244,12 @@ impl NegativeAckTracker {
             .count()
     }
 
+    /// Whether a nack is going to bring back the entry of this message.
+    pub(crate) fn is_nacked(&self, message_id: &MessageIdData) -> bool {
+        self.entries
+            .contains_key(&NormalizedMessageId::from_message_id(message_id))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

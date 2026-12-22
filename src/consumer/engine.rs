@@ -1,16 +1,17 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
 use futures::{
     channel::{mpsc, mpsc::UnboundedSender},
-    SinkExt, StreamExt,
+    FutureExt, SinkExt, StreamExt,
 };
 
 use crate::{
@@ -19,7 +20,7 @@ use crate::{
         batched_message_iterator::BatchedMessageIterator,
         data::{
             DeadLetterPolicy, InternalEngineEvent, InternalEngineMessage,
-            InternalMessageIdDataSender,
+            InternalMessageIdDataResult, InternalMessageIdDataSender,
         },
         negative_ack_backoff::NegativeAckBackoff,
         negative_ack_tracker::{
@@ -42,6 +43,15 @@ use crate::{
 const UNACKED_REDELIVERY_TICK_INTERVAL: Duration = Duration::from_millis(500);
 const SYSTEM_PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
 const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
+
+/// The flow permits that a broker message uses: one for each message of a batch.
+fn permits_used(message: &RawMessage) -> i64 {
+    message
+        .payload
+        .as_ref()
+        .and_then(|payload| payload.metadata.num_messages_in_batch)
+        .unwrap_or(1) as i64
+}
 
 #[async_trait::async_trait]
 trait NegativeAckRedeliveryRequester {
@@ -118,10 +128,19 @@ pub struct ConsumerEngine<Exe: Executor> {
     id: u64,
     name: Option<String>,
     tx: InternalMessageIdDataSender,
+    /// messages of the current subscription, `None` once the connection stopped sending them
     messages_rx: Option<mpsc::UnboundedReceiver<RawMessage>>,
-    engine_rx: Option<mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>>,
-    event_rx: mpsc::UnboundedReceiver<InternalEngineEvent<Exe>>,
-    event_tx: UnboundedSender<InternalEngineEvent<Exe>>,
+    /// taken from `messages_rx`, not processed yet
+    received: VecDeque<RawMessage>,
+    /// the messages of one broker entry, waiting for room in the receive queue (`tx`)
+    deliveries: VecDeque<InternalMessageIdDataResult>,
+    /// acks (id, cumulative) for the entry in `deliveries`
+    held_acks: Vec<(MessageIdData, bool)>,
+    /// requests from the application, which ends them by dropping the consumer
+    engine_rx: mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
+    /// requests from the redelivery tickers
+    ticks_rx: mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
+    ticks_tx: UnboundedSender<InternalEngineMessage<Exe>>,
     batch_size: u32,
     remaining_messages: i64,
     unacked_message_redelivery_delay: Option<Duration>,
@@ -160,7 +179,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         dead_letter_policy: Option<DeadLetterPolicy>,
         options: ConsumerOptions,
     ) -> ConsumerEngine<Exe> {
-        let (event_tx, event_rx) = mpsc::unbounded();
+        let (ticks_tx, ticks_rx) = mpsc::unbounded();
         ConsumerEngine {
             client,
             connection,
@@ -171,9 +190,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             name,
             tx,
             messages_rx: Some(messages_rx),
-            engine_rx: Some(engine_rx),
-            event_rx,
-            event_tx,
+            received: VecDeque::new(),
+            deliveries: VecDeque::new(),
+            held_acks: Vec::new(),
+            engine_rx,
+            ticks_rx,
+            ticks_tx,
             batch_size,
             remaining_messages: batch_size as i64,
             unacked_message_redelivery_delay,
@@ -190,49 +212,20 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
     }
 
-    fn register_source<E, M>(&self, mut rx: mpsc::UnboundedReceiver<E>, mapper: M) -> Result<(), ()>
-    where
-        E: Send + 'static,
-        M: Fn(Option<E>) -> InternalEngineEvent<Exe> + Send + Sync + 'static,
-    {
-        let mut event_tx = self.event_tx.clone();
-
-        self.client.executor.spawn(Box::pin(async move {
-            while let Some(msg) = rx.next().await {
-                let r = event_tx.send(mapper(Some(msg))).await;
-                if let Err(err) = r {
-                    log::error!("Error sending event to channel - {err}");
-                    if err.is_disconnected() {
-                        break;
-                    }
-                }
-            }
-
-            let send_end_res = event_tx.send(mapper(None)).await;
-            if let Err(err) = send_end_res {
-                log::debug!("Error sending close event to channel - {err}");
-            }
-
-            log::trace!("rx terminated");
-        }))
-    }
-
     /// Asks for the redelivery of the unacked messages at regular intervals.
     ///
     /// The ticker stops with the engine, and does not keep it alive when the application drops
     /// the consumer.
     fn start_unacked_redelivery_ticker(&self) -> Result<(), ()> {
-        let mut event_tx = self.event_tx.clone();
+        let mut ticks_tx = self.ticks_tx.clone();
         let mut interval = self
             .client
             .executor
             .interval(UNACKED_REDELIVERY_TICK_INTERVAL);
         self.client.executor.spawn(Box::pin(async move {
             while interval.next().await.is_some() {
-                if event_tx
-                    .send(InternalEngineEvent::EngineMessage(Some(
-                        InternalEngineMessage::UnackedRedelivery,
-                    )))
+                if ticks_tx
+                    .send(InternalEngineMessage::UnackedRedelivery)
                     .await
                     .is_err()
                 {
@@ -240,6 +233,84 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 }
             }
         }))
+    }
+
+    /// Waits for the next request or broker message, and meanwhile hands the pending deliveries to
+    /// the application, as its receive queue gets room.
+    ///
+    /// In this order:
+    /// - the broker closed the consumer or the connection: requests must wait for the new
+    ///   subscription, because the broker ignores the acks of a closed consumer
+    /// - requests, which never wait for room in the receive queue: an application that stopped
+    ///   receiving still gets its acks to the broker
+    /// - broker messages, only once everything before them is delivered
+    async fn next_event(&mut self) -> InternalEngineEvent<Exe> {
+        futures::future::poll_fn(|cx| {
+            while let Some(messages_rx) = self.messages_rx.as_mut() {
+                match messages_rx.poll_next_unpin(cx) {
+                    Poll::Ready(Some(message)) if message.command.close_consumer.is_some() => {
+                        return Poll::Ready(InternalEngineEvent::Message(Some(message)));
+                    }
+                    Poll::Ready(Some(message)) => self.received.push_back(message),
+                    Poll::Ready(None) => {
+                        self.messages_rx = None;
+                        return Poll::Ready(InternalEngineEvent::Message(None));
+                    }
+                    Poll::Pending => break,
+                }
+            }
+
+            if let Poll::Ready(request) = self.engine_rx.poll_next_unpin(cx) {
+                return Poll::Ready(InternalEngineEvent::EngineMessage(request));
+            }
+            if let Poll::Ready(tick) = self.ticks_rx.poll_next_unpin(cx) {
+                return Poll::Ready(InternalEngineEvent::EngineMessage(tick));
+            }
+
+            while !self.deliveries.is_empty() {
+                let room = futures::ready!(self.tx.poll_ready(cx));
+                if room.is_err() || !self.deliver_next() {
+                    // The application dropped the consumer. The end of its requests, which stops
+                    // the engine, is on its way.
+                    return Poll::Pending;
+                }
+            }
+            if !self.held_acks.is_empty() || self.needs_flow() {
+                return Poll::Ready(InternalEngineEvent::EngineMessage(Some(
+                    InternalEngineMessage::EntryDelivered,
+                )));
+            }
+
+            match self.received.pop_front() {
+                Some(message) => Poll::Ready(InternalEngineEvent::Message(Some(message))),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// Moves the oldest delivery to the receive queue, which must have room for it.
+    ///
+    /// Returns `false` if the application dropped the consumer. The delivery then stays, so that
+    /// an ack for its entry is still held: the broker must send the entry again.
+    fn deliver_next(&mut self) -> bool {
+        let Some(delivery) = self.deliveries.pop_front() else {
+            return true;
+        };
+        match self.tx.try_send(delivery) {
+            Ok(()) => true,
+            Err(e) => {
+                debug!("consumer {} was dropped: {e}", self.id);
+                self.deliveries.push_front(e.into_inner());
+                false
+            }
+        }
+    }
+
+    /// Whether to ask the broker for more messages: less than half of the permits are left, and
+    /// the receive queue took everything that came before. A paused application gets no more.
+    fn needs_flow(&self) -> bool {
+        self.deliveries.is_empty() && self.remaining_messages < (self.batch_size.div_ceil(2) as i64)
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -265,20 +336,6 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 self.reconnect_or_report().await?;
             }
 
-            if let Some(messages_rx) = self.messages_rx.take() {
-                self.register_source(messages_rx, |msg| InternalEngineEvent::Message(msg))
-                    .map_err(|_| {
-                        Error::Custom(String::from("Error registering messages_rx source"))
-                    })?;
-            }
-
-            if let Some(engine_rx) = self.engine_rx.take() {
-                self.register_source(engine_rx, |msg| InternalEngineEvent::EngineMessage(msg))
-                    .map_err(|_| {
-                        Error::Custom(String::from("Error registering engine_rx source"))
-                    })?;
-            }
-
             // In the casual workflow, we use the `batch_size` as a maximum number that we could
             // send using a send flow command message to ask the broker to send us
             // messages, which is why we have a subtraction below (`batch_size` -
@@ -301,7 +358,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             // BatchMessage (1024) -> (batch_size = 1000, remaining_messages = 4294967096, no flow message trigger) [underflow on remaining messages - without the patch]
             // BatchMessage (1024) -> (batch_size = 1000, remaining_messages = -1124, flow message trigger, ask broker to send =>  batch_size - remaining_messages = 2124) [no underflow on remaining messages - with the patch]
             // ```
-            if self.remaining_messages < (self.batch_size.div_ceil(2) as i64) {
+            if self.needs_flow() {
                 match self
                     .connection
                     .sender()
@@ -328,7 +385,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 self.remaining_messages = self.batch_size as i64;
             }
 
-            match Self::timeout(self.event_rx.next(), Duration::from_secs(1)).await {
+            match Self::timeout(self.next_event(), Duration::from_secs(1)).await {
                 Err(_) => {
                     // If you are reading this comment, you may have an issue where you have
                     // received a batched message that is greater that the batch
@@ -343,23 +400,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     // ```
                     debug!("consumer engine: timeout (1s)");
                 }
-                Ok(Some(InternalEngineEvent::Message(msg))) => {
+                Ok(InternalEngineEvent::Message(msg)) => {
                     debug!("consumer engine: received message, {:?}", msg);
                     let out = self.handle_message_opt(msg).await;
                     if let Some(res) = out {
                         return res;
                     }
                 }
-                Ok(Some(InternalEngineEvent::EngineMessage(msg))) => {
+                Ok(InternalEngineEvent::EngineMessage(msg)) => {
                     debug!("consumer engine: received engine message");
                     let continue_loop = self.handle_ack_opt(msg).await;
                     if !continue_loop {
                         return Ok(());
                     }
-                }
-                Ok(None) => {
-                    log::warn!("Event stream is terminated");
-                    return Ok(());
                 }
             }
         }
@@ -375,17 +428,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 None
             }
             Some(message) => {
-                self.remaining_messages -= message
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| {
-                        debug!(
-                            "Consumer: received message payload, num_messages_in_batch = {:?}",
-                            payload.metadata.num_messages_in_batch
-                        );
-                        payload.metadata.num_messages_in_batch
-                    })
-                    .unwrap_or(1) as i64;
+                self.remaining_messages -= permits_used(&message);
 
                 match self.process_message(message).await {
                     // Continue
@@ -393,12 +436,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     // End of Topic
                     Ok(false) => Some(Ok(())),
                     Err(e) => {
-                        if let Err(e) = self.tx.send(Err(e)).await {
-                            error!("cannot send a message from the consumer engine to the consumer({}), stopping the engine", self.id);
-                            Some(Err(Error::Consumer(e.into())))
-                        } else {
-                            None
-                        }
+                        self.deliveries.push_back(Err(e));
+                        None
                     }
                 }
             }
@@ -410,6 +449,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             None => {
                 trace!("ack channel was closed");
                 false
+            }
+            Some(InternalEngineMessage::Received(message_id)) => {
+                // the nack of another message of the batch brings back the whole batch, and only
+                // after the delay of the nack
+                let nacked = self
+                    .negative_ack_tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.is_nacked(&message_id));
+                if let (Some(delay), false) = (self.unacked_message_redelivery_delay, nacked) {
+                    self.unacked_messages
+                        .insert(message_id, Instant::now() + delay);
+                }
+                true
             }
             Some(InternalEngineMessage::Ack(message_id, cumulative)) => {
                 self.ack(message_id, cumulative).await;
@@ -466,6 +518,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 self.clear_negative_ack_state();
                 true
             }
+            Some(InternalEngineMessage::EntryDelivered) => {
+                for (message_id, cumulative) in std::mem::take(&mut self.held_acks) {
+                    self.send_ack(message_id, cumulative).await;
+                }
+                true
+            }
         }
     }
 
@@ -498,7 +556,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         let ticker_running = Arc::new(AtomicBool::new(true));
         self.negative_ack_ticker_running = Some(ticker_running.clone());
         let due_event_pending = self.negative_ack_due_event_pending.clone();
-        let mut event_tx = self.event_tx.clone();
+        let mut ticks_tx = self.ticks_tx.clone();
         let mut interval = self
             .client
             .executor
@@ -517,10 +575,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     continue;
                 }
 
-                if event_tx
-                    .send(InternalEngineEvent::EngineMessage(Some(
-                        InternalEngineMessage::NegativeAckRedelivery,
-                    )))
+                if ticks_tx
+                    .send(InternalEngineMessage::NegativeAckRedelivery)
                     .await
                     .is_err()
                 {
@@ -713,6 +769,22 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             }
         }
         self.stop_negative_ack_ticker_if_idle();
+
+        // the ack of one message acks its whole entry: sent now, it would lose the messages of
+        // the entry that the application did not get yet, if the consumer stops before it does
+        let undelivered = self.deliveries.iter().find_map(|res| res.as_ref().ok());
+        if undelivered.is_some_and(|(id, ..)| {
+            (id.ledger_id, id.entry_id) == (message_id.ledger_id, message_id.entry_id)
+        }) {
+            // the application is done with it: no resend
+            self.unacked_messages.remove(&message_id);
+            self.held_acks.push((message_id, cumulative));
+            return;
+        }
+        self.send_ack(message_id, cumulative).await;
+    }
+
+    async fn send_ack(&mut self, message_id: MessageIdData, cumulative: bool) {
         let res = self
             .connection
             .sender()
@@ -971,31 +1043,10 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     self.ack(message_id, false).await;
                 }
                 _ => {
-                    self.send_to_consumer(message_id, payload, redelivery_count)
-                        .await?
+                    self.deliveries
+                        .push_back(Ok((message_id, payload, redelivery_count)));
                 }
             }
-        }
-        Ok(())
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn send_to_consumer(
-        &mut self,
-        message_id: MessageIdData,
-        payload: Payload,
-        redelivery_count: Option<u32>,
-    ) -> Result<(), Error> {
-        let now = Instant::now();
-        self.tx
-            .send(Ok((message_id.clone(), payload, redelivery_count)))
-            .await
-            .map_err(|e| {
-                error!("tx returned {:?}", e);
-                Error::Custom("tx closed".to_string())
-            })?;
-        if let Some(duration) = self.unacked_message_redelivery_delay {
-            self.unacked_messages.insert(message_id, now + duration);
         }
         Ok(())
     }
@@ -1030,15 +1081,18 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
     }
 
-    /// Sends the error to the consumer, like `handle_message_opt` does.
+    /// Sends the error to the consumer, after the messages that still wait for its receive queue.
     async fn report(&mut self, error: Error) -> Error {
         error!("consumer {} stopping: {}", self.debug_format(), error);
         let description = error.to_string();
-        if let Err(e) = self.tx.send(Err(error)).await {
-            error!(
-                "cannot send an error from the consumer engine to the consumer({}): {:?}",
-                self.id, e
-            );
+        self.deliveries.push_back(Err(error));
+        while !self.deliveries.is_empty() {
+            let event = Self::timeout(self.next_event(), Duration::from_secs(1)).await;
+            if let Ok(InternalEngineEvent::EngineMessage(msg)) = event {
+                if !self.handle_ack_opt(msg).await {
+                    break;
+                }
+            }
         }
         Error::Custom(description)
     }
@@ -1074,12 +1128,35 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         )
         .await?;
 
-        self.messages_rx = Some(messages);
+        let old_messages = self.messages_rx.replace(messages);
+        if self.options.durable == Some(false) {
+            // The new subscription of a reader starts at its first position again. That can be
+            // after the messages that the application did not get yet, so keep them, also those
+            // that came after the last look at the old source.
+            if let Some(mut old_messages) = old_messages {
+                while let Some(Some(message)) = old_messages.next().now_or_never() {
+                    if message.command.close_consumer.is_none() {
+                        self.received.push_back(message);
+                    }
+                }
+            }
+        } else {
+            // the application never got these, and the broker sends them again
+            self.received.clear();
+        }
+        // the broker sends the whole entry again, unless a seek moved the subscription past it
+        self.held_acks.clear();
         // the broker sends nothing before the flow: re-send the acks first, so that it already
         // has them when it starts dispatching
         self.resend_pending_acks().await;
-        send_initial_flow(&self.connection, &self.topic, self.id, self.batch_size).await?;
-        self.remaining_messages = self.batch_size as i64;
+        // the kept messages use a part of the window, or each reconnection of a paused reader
+        // would add a window of messages to them
+        let kept: i64 = self.received.iter().map(permits_used).sum();
+        let permits = (self.batch_size as i64 - kept).max(0);
+        if permits > 0 {
+            send_initial_flow(&self.connection, &self.topic, self.id, permits as u32).await?;
+        }
+        self.remaining_messages = kept + permits;
 
         Ok(())
     }
@@ -1147,6 +1224,292 @@ mod tests {
         consumer::negative_ack_tracker::{NegativeAckSchedule, NegativeAckTracker},
         message::proto::MessageIdData,
     };
+
+    /// The connection dies before the first loop iteration, the reconnection fails, and the
+    /// application dropped the consumer.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn engine_of_a_dropped_consumer_stops_when_the_reconnection_fails() {
+        // Pulsar 2.11 answers the lookup with an error that the client retries
+        let retry_options = crate::OperationRetryOptions {
+            max_retries: Some(0),
+            ..Default::default()
+        };
+        let client: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", crate::TokioExecutor)
+            .with_operation_retry_options(retry_options)
+            .build()
+            .await
+            .unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        connection.sender().simulate_writer_failure();
+
+        let (tx, rx) = mpsc::channel(10);
+        let (engine_tx, engine_rx) = mpsc::unbounded();
+        let (_messages_tx, messages_rx) = mpsc::unbounded();
+        let mut engine = ConsumerEngine::new(
+            client,
+            connection,
+            "persistent://no-such-tenant/ns/topic".to_string(),
+            "sub".to_string(),
+            SubType::Shared,
+            1,
+            None,
+            tx,
+            messages_rx,
+            engine_rx,
+            10,
+            None,
+            None,
+            None,
+            None,
+            ConsumerOptions::default(),
+        );
+        drop(rx);
+        drop(engine_tx);
+
+        let res = tokio::time::timeout(Duration::from_secs(20), engine.engine()).await;
+        assert!(res.expect("the engine still runs").is_err());
+    }
+
+    /// An engine that does not run, with the other ends of its receive queue, of its requests and
+    /// of its broker messages.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn idle_engine(
+        receiver_queue_size: usize,
+    ) -> (
+        ConsumerEngine<crate::TokioExecutor>,
+        mpsc::Receiver<InternalMessageIdDataResult>,
+        UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
+        UnboundedSender<RawMessage>,
+    ) {
+        let client: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", crate::TokioExecutor)
+            .build()
+            .await
+            .unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        let (tx, rx) = mpsc::channel(receiver_queue_size);
+        let (engine_tx, engine_rx) = mpsc::unbounded();
+        let (messages_tx, messages_rx) = mpsc::unbounded();
+        let engine = ConsumerEngine::new(
+            client,
+            connection,
+            "topic".to_string(),
+            "sub".to_string(),
+            SubType::Shared,
+            1,
+            None,
+            tx,
+            messages_rx,
+            engine_rx,
+            10,
+            None,
+            None,
+            None,
+            None,
+            ConsumerOptions::default(),
+        );
+        (engine, rx, engine_tx, messages_tx)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_close_of_the_broker_goes_before_the_waiting_acks() {
+        let (mut engine, _rx, engine_tx, messages_tx) = idle_engine(10).await;
+
+        // both arrive while the engine is busy
+        engine_tx
+            .unbounded_send(InternalEngineMessage::Ack(message_id(1, 2, None), false))
+            .unwrap();
+        messages_tx
+            .unbounded_send(RawMessage {
+                command: BaseCommand {
+                    close_consumer: Some(CommandCloseConsumer::default()),
+                    ..Default::default()
+                },
+                payload: None,
+            })
+            .unwrap();
+
+        assert!(
+            matches!(
+                engine.next_event().await,
+                InternalEngineEvent::Message(Some(_))
+            ),
+            "the ack goes to the closed consumer, and the broker ignores it"
+        );
+        assert!(matches!(
+            engine.next_event().await,
+            InternalEngineEvent::EngineMessage(Some(InternalEngineMessage::Ack(..)))
+        ));
+    }
+
+    /// A broker message with a batch of 3.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn batch_of_three(entry_id: u64) -> RawMessage {
+        RawMessage {
+            command: BaseCommand {
+                message: Some(CommandMessage {
+                    message_id: message_id(1, entry_id, None),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payload: Some(Payload {
+                metadata: proto::MessageMetadata {
+                    num_messages_in_batch: Some(3),
+                    ..Default::default()
+                },
+                data: vec![],
+            }),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reader_keeps_its_messages_within_its_window_when_it_reconnects() {
+        // the window is 10 messages
+        for (durable, entries, kept, permits) in [
+            (Some(false), 2, 2, 4),
+            (Some(false), 4, 4, 0),
+            // the broker sends them again to a durable subscription
+            (None, 4, 0, 10),
+        ] {
+            let (mut engine, _rx, _engine_tx, messages_tx) = idle_engine(10).await;
+            engine.topic = format!("reader_window_{}", rand::random::<u32>());
+            engine.options.durable = durable;
+            engine.received.push_back(batch_of_three(0));
+            // these come while the engine is busy, and then it finds the connection dead
+            for entry_id in 1..entries {
+                messages_tx
+                    .unbounded_send(batch_of_three(entry_id))
+                    .unwrap();
+            }
+
+            engine.reconnect().await.unwrap();
+
+            let entry_ids = engine.received.iter().map(|message| {
+                let command = message.command.message.as_ref().unwrap();
+                command.message_id.entry_id
+            });
+            assert_eq!(entry_ids.collect::<Vec<_>>(), Vec::from_iter(0..kept));
+            assert_eq!(engine.remaining_messages, permits + 3 * kept as i64);
+            // the broker handles the commands of a connection in order: it has the flow now
+            let sender = engine.connection.sender();
+            sender.get_last_message_id(engine.id).await.unwrap();
+            let stats = crate::test_utils::subscription_stats(&engine.topic, "sub").await;
+            assert_eq!(stats["consumers"][0]["availablePermits"], permits);
+        }
+    }
+
+    /// A message of the batch in entry 2 of ledger 1.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn delivery(batch_index: i32) -> InternalMessageIdDataResult {
+        let payload = Payload {
+            metadata: Default::default(),
+            data: vec![],
+        };
+        Ok((message_id(1, 2, Some(batch_index)), payload, None))
+    }
+
+    /// The receive queue takes one message at a time, and the entry has three.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn flow_waits_until_the_receive_queue_took_the_whole_entry() {
+        let (mut engine, mut rx, _engine_tx, _messages_tx) = idle_engine(0).await;
+        engine.remaining_messages = 0;
+        for batch_index in 0..3 {
+            engine.deliveries.push_back(delivery(batch_index));
+        }
+
+        let event = tokio::time::timeout(Duration::from_millis(100), engine.next_event()).await;
+        assert!(event.is_err());
+        assert!(!engine.needs_flow());
+
+        // the engine continues right away, not after the timeout of its loop
+        let receive = async {
+            for _ in 0..3 {
+                rx.next().await.unwrap().unwrap();
+            }
+        };
+        let event = tokio::time::timeout(Duration::from_secs(5), engine.next_event());
+        let (event, ()) = futures::join!(event, receive);
+        assert!(matches!(
+            event,
+            Ok(InternalEngineEvent::EngineMessage(Some(
+                InternalEngineMessage::EntryDelivered
+            )))
+        ));
+        assert!(engine.needs_flow());
+    }
+
+    /// The application acks a message of a batch, and drops the consumer when the engine is about
+    /// to deliver the last one.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_delivery_that_fails_still_holds_the_acks_of_its_entry() {
+        let (mut engine, rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.deliveries.push_back(delivery(1));
+        drop(rx);
+
+        assert!(!engine.deliver_next());
+        engine.ack(message_id(1, 2, Some(0)), false).await;
+        assert_eq!(engine.held_acks, [(message_id(1, 2, Some(0)), false)]);
+    }
+
+    /// The application nacks the first message of a batch, and then takes the next one.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn resend_delay_does_not_shorten_the_delay_of_a_nack() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.unacked_message_redelivery_delay = Some(Duration::from_secs(1));
+
+        let other_entry = message_id(1, 3, Some(1));
+        for event in [
+            InternalEngineMessage::Received(message_id(1, 2, Some(0))),
+            InternalEngineMessage::Nack(message_id(1, 2, Some(0)), None),
+            InternalEngineMessage::Received(message_id(1, 2, Some(1))),
+            InternalEngineMessage::Received(other_entry.clone()),
+        ] {
+            engine.handle_ack_opt(Some(event)).await;
+        }
+        assert!(engine.unacked_messages.keys().eq([&other_entry]));
+    }
 
     #[test]
     fn nack_handling_uses_tracker_with_zero_delay_immediate_redelivery() {
