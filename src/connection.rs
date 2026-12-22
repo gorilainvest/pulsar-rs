@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Debug,
     net::SocketAddr,
     pin::Pin,
@@ -49,6 +49,10 @@ pub(crate) enum Register {
     RemoveConsumer {
         consumer_id: u64,
     },
+    /// the producer is (re)created on this connection, forget an earlier close by the broker
+    Producer {
+        producer_id: u64,
+    },
     Ping {
         resolver: oneshot::Sender<()>,
     },
@@ -61,8 +65,12 @@ pub enum RequestKey {
     ProducerSend { producer_id: u64, sequence_id: u64 },
     Consumer { consumer_id: u64 },
     CloseConsumer { consumer_id: u64, request_id: u64 },
+    CloseProducer { producer_id: u64 },
     AuthChallenge,
 }
+
+/// ids of the producers closed by the broker on a connection
+type ClosedProducers = Arc<std::sync::Mutex<BTreeSet<u64>>>;
 
 /// Authentication parameters
 #[derive(Clone)]
@@ -102,6 +110,7 @@ pub(crate) struct Receiver<S: Stream<Item = Result<Message, ConnectionError>>> {
     shutdown: Pin<Box<oneshot::Receiver<()>>>,
     ping: Option<oneshot::Sender<()>>,
     auth_challenge: mpsc::UnboundedSender<()>,
+    closed_producers: ClosedProducers,
 }
 
 impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
@@ -113,6 +122,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
         registrations: mpsc::UnboundedReceiver<Register>,
         shutdown: oneshot::Receiver<()>,
         auth_challenge: mpsc::UnboundedSender<()>,
+        closed_producers: ClosedProducers,
     ) -> Receiver<S> {
         Receiver {
             inbound: Box::pin(inbound),
@@ -125,6 +135,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
             shutdown: Box::pin(shutdown),
             ping: None,
             auth_challenge,
+            closed_producers,
         }
     }
 }
@@ -150,10 +161,22 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                         Some(msg) => {
                             let _ = resolver.send(msg);
                         }
-                        None => {
-                            self.pending_requests.insert(key, resolver);
-                        }
+                        None => match key {
+                            // the broker already closed this producer, no receipt will come
+                            RequestKey::ProducerSend { producer_id, .. }
+                                if self.closed_producers.lock().unwrap().contains(&producer_id) =>
+                            {
+                                let _ =
+                                    resolver.send(messages::close_producer(producer_id, u64::MAX));
+                            }
+                            key => {
+                                self.pending_requests.insert(key, resolver);
+                            }
+                        },
                     }
+                }
+                Poll::Ready(Some(Register::Producer { producer_id })) => {
+                    self.closed_producers.lock().unwrap().remove(&producer_id);
                 }
                 Poll::Ready(Some(Register::Consumer {
                     consumer_id,
@@ -236,6 +259,37 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                                     }
                                 }
                             }
+                            Some(RequestKey::CloseProducer { producer_id }) => {
+                                match &msg.command.send_error {
+                                    Some(e) => warn!("Producer {producer_id} send error: {e:?}"),
+                                    None => {
+                                        info!(
+                                            "Broker notification of closed producer: {producer_id}"
+                                        )
+                                    }
+                                }
+                                self.closed_producers.lock().unwrap().insert(producer_id);
+                                // no receipt will come for its pending sends: fail them so the
+                                // producer reconnects and resends them right away
+                                let first = RequestKey::ProducerSend {
+                                    producer_id,
+                                    sequence_id: 0,
+                                };
+                                let last = RequestKey::ProducerSend {
+                                    producer_id,
+                                    sequence_id: u64::MAX,
+                                };
+                                let keys: Vec<_> = self
+                                    .pending_requests
+                                    .range(first..=last)
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                for key in keys {
+                                    if let Some(resolver) = self.pending_requests.remove(&key) {
+                                        let _ = resolver.send(msg.clone());
+                                    }
+                                }
+                            }
                             Some(RequestKey::AuthChallenge) => {
                                 debug!("Received AuthChallenge");
                                 let _ = self.auth_challenge.unbounded_send(());
@@ -303,6 +357,18 @@ enum SendChannel {
     DataTrySend,
 }
 
+type ReceiverShutdown = Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>;
+
+fn shutdown_receiver(shutdown: &ReceiverShutdown) {
+    if let Some(shutdown) = shutdown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        let _ = shutdown.send(());
+    }
+}
+
 /// An owned type that can send messages like a connection
 //#[derive(Clone)]
 pub struct ConnectionSender<Exe: Executor> {
@@ -310,11 +376,12 @@ pub struct ConnectionSender<Exe: Executor> {
     data_tx: async_channel::Sender<Message>,
     control_tx: async_channel::Sender<Message>,
     registrations: mpsc::UnboundedSender<Register>,
-    receiver_shutdown: Option<oneshot::Sender<()>>,
+    receiver_shutdown: ReceiverShutdown,
     request_id: SerialId,
     error: SharedError,
     executor: Arc<Exe>,
     operation_timeout: Duration,
+    closed_producers: ClosedProducers,
 }
 
 impl<Exe: Executor> ConnectionSender<Exe> {
@@ -324,22 +391,24 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         data_tx: async_channel::Sender<Message>,
         control_tx: async_channel::Sender<Message>,
         registrations: mpsc::UnboundedSender<Register>,
-        receiver_shutdown: oneshot::Sender<()>,
+        receiver_shutdown: ReceiverShutdown,
         request_id: SerialId,
         error: SharedError,
         executor: Arc<Exe>,
         operation_timeout: Duration,
+        closed_producers: ClosedProducers,
     ) -> ConnectionSender<Exe> {
         ConnectionSender {
             connection_id,
             data_tx,
             control_tx,
             registrations,
-            receiver_shutdown: Some(receiver_shutdown),
+            receiver_shutdown,
             request_id,
             error,
             executor,
             operation_timeout,
+            closed_producers,
         }
     }
 
@@ -399,6 +468,9 @@ impl<Exe: Executor> ConnectionSender<Exe> {
                             std::io::ErrorKind::TimedOut,
                             "timeout when sending ping to the Pulsar server",
                         )));
+                        // half-open: stop using the connection and close the socket, instead of
+                        // letting a taken error make it look valid again
+                        self.shutdown();
                         Err(ConnectionError::Io(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "timeout when sending ping to the Pulsar server",
@@ -473,6 +545,10 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     ) -> Result<proto::CommandProducerSuccess, ConnectionError> {
         let request_id = self.request_id.get();
         let msg = messages::create_producer(topic, producer_name, producer_id, request_id, options);
+        // if this fails, send_message below fails with Disconnected too
+        let _ = self
+            .registrations
+            .unbounded_send(Register::Producer { producer_id });
         self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
             resp.command.producer_success
         })
@@ -554,12 +630,52 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         .await
     }
 
+    /// Whether the writer or the receiver stopped. This is sticky, unlike the shared error
+    /// which is cleared when taken.
+    fn is_dead(&self) -> bool {
+        self.control_tx.is_closed() || self.registrations.is_closed()
+    }
+
+    /// Stops the receiver and the writer, which closes the socket.
+    fn shutdown(&self) {
+        shutdown_receiver(&self.receiver_shutdown);
+        self.control_tx.close();
+        self.data_tx.close();
+    }
+
+    /// Whether `shutdown` was called, which closes the socket.
+    #[cfg(test)]
+    pub(crate) fn is_shut_down(&self) -> bool {
+        self.receiver_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+    }
+
+    /// Simulates a writer stopped by a failed write: further sends fail and the connection
+    /// error is set, for the first engine that notices it to take.
+    #[cfg(test)]
+    pub(crate) fn simulate_writer_failure(&self) {
+        self.control_tx.close();
+        self.error.set(ConnectionError::Disconnected);
+    }
+
+    /// Fails when the writer or the receiver stopped. The writer may still be running when only
+    /// the receiver did (e.g. the broker closed the socket), and what it writes is lost.
+    fn ensure_alive(&self) -> Result<(), ConnectionError> {
+        if self.is_dead() {
+            return Err(ConnectionError::Disconnected);
+        }
+        Ok(())
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn send_flow(
         &self,
         consumer_id: u64,
         message_permits: u32,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::flow(consumer_id, message_permits))
             .await?;
@@ -573,6 +689,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         message_ids: Vec<proto::MessageIdData>,
         cumulative: bool,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::ack(consumer_id, message_ids, cumulative))
             .await?;
@@ -585,6 +702,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         consumer_id: u64,
         message_ids: Vec<proto::MessageIdData>,
     ) -> Result<(), ConnectionError> {
+        self.ensure_alive()?;
         self.control_tx
             .send(messages::redeliver_unacknowleged_messages(
                 consumer_id,
@@ -1260,11 +1378,11 @@ impl<Exe: Executor> Connection<Exe> {
                 Some(error.message),
             )),
             Some(Ok(msg)) => {
-                trace!("received connection response: {:?}", &msg);
+                trace!("received connection response: {:?}", msg);
                 let Some(c) = msg.command.connected else {
                     return Err(ConnectionError::Unexpected(format!(
                         "Unexpected message from pulsar: {:?}",
-                        &msg.command
+                        msg.command
                     )));
                 };
 
@@ -1284,7 +1402,10 @@ impl<Exe: Executor> Connection<Exe> {
         let (registrations_tx, registrations_rx) = mpsc::unbounded();
         let error = SharedError::new();
         let (receiver_shutdown_tx, receiver_shutdown_rx) = oneshot::channel();
+        let receiver_shutdown: ReceiverShutdown =
+            Arc::new(std::sync::Mutex::new(Some(receiver_shutdown_tx)));
         let (auth_challenge_tx, mut auth_challenge_rx) = mpsc::unbounded();
+        let closed_producers = ClosedProducers::default();
 
         if executor
             .spawn(Box::pin(
@@ -1295,6 +1416,7 @@ impl<Exe: Executor> Connection<Exe> {
                     registrations_rx,
                     receiver_shutdown_rx,
                     auth_challenge_tx,
+                    closed_producers.clone(),
                 )
                 .map(|_| ()),
             ))
@@ -1362,11 +1484,12 @@ impl<Exe: Executor> Connection<Exe> {
             data_tx,
             control_tx,
             registrations_tx,
-            receiver_shutdown_tx,
+            receiver_shutdown,
             SerialId::new(),
             error,
             executor.clone(),
             operation_timeout,
+            closed_producers,
         );
 
         Ok(sender)
@@ -1382,9 +1505,27 @@ impl<Exe: Executor> Connection<Exe> {
         self.sender.error.remove()
     }
 
+    /// Whether the connection can still be used.
+    ///
+    /// A connection whose writer or receiver stopped is dead for good, whether or not its error
+    /// was already taken with [`Connection::error`]: it is shut down (so that the broker drops
+    /// what is attached to it) and never reported valid again.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn is_valid(&self) -> bool {
+        if self.sender.is_dead() {
+            self.sender.shutdown();
+            return false;
+        }
         !self.sender.error.is_set()
+    }
+
+    /// whether the broker closed this producer on this connection
+    pub fn is_producer_closed(&self, producer_id: u64) -> bool {
+        self.sender
+            .closed_producers
+            .lock()
+            .unwrap()
+            .contains(&producer_id)
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -1403,9 +1544,7 @@ impl<Exe: Executor> Drop for Connection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn drop(&mut self) {
         debug!("dropping connection {} for {}", self.id, self.url);
-        if let Some(shutdown) = self.sender.receiver_shutdown.take() {
-            let _ = shutdown.send(());
-        }
+        self.sender.shutdown();
     }
 }
 
@@ -1596,6 +1735,7 @@ pub(crate) mod messages {
                     publish_time: Utc::now().timestamp_millis() as u64,
                     replicated_from: None,
                     partition_key: message.partition_key,
+                    partition_key_b64_encoded: message.partition_key_b64_encoded,
                     ordering_key: message.ordering_key,
                     replicate_to: message.replicate_to,
                     compression: message.compression,
@@ -1882,7 +2022,7 @@ mod tests {
     use tokio::{net::TcpListener, sync::RwLock};
     use uuid::Uuid;
 
-    use super::{Connection, Receiver};
+    use super::{Connection, Receiver, Register, RequestKey};
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
@@ -1928,6 +2068,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            Default::default(),
         )));
 
         if error.is_set() {
@@ -1965,6 +2106,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            Default::default(),
         )));
 
         let pong = tokio::time::timeout(Duration::from_secs(1), control_rx.recv())
@@ -1978,6 +2120,70 @@ mod tests {
             pong.command
         );
         assert!(!error.is_set(), "receiver should not set error on ping");
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn receiver_fails_sends_of_producer_closed_by_broker() {
+        let (message_tx, message_rx) = mpsc::unbounded();
+        let (control_tx, _control_rx) = async_channel::unbounded();
+        let (registrations_tx, registrations_rx) = mpsc::unbounded();
+        let error = SharedError::new();
+        let (_receiver_shutdown_tx, receiver_shutdown_rx) = oneshot::channel();
+        let (auth_challenge_tx, _auth_challenge_rx) = mpsc::unbounded();
+        let closed_producers = super::ClosedProducers::default();
+
+        tokio::spawn(Box::pin(Receiver::new(
+            message_rx,
+            control_tx,
+            error.clone(),
+            registrations_rx,
+            receiver_shutdown_rx,
+            auth_challenge_tx,
+            closed_producers.clone(),
+        )));
+
+        let send = |producer_id, sequence_id| {
+            let (resolver, response) = oneshot::channel();
+            let key = RequestKey::ProducerSend {
+                producer_id,
+                sequence_id,
+            };
+            registrations_tx
+                .unbounded_send(Register::Request { key, resolver })
+                .unwrap();
+            response
+        };
+        let wait = Duration::from_millis(200);
+        let pending = send(1, 0);
+        let other_producer = send(2, 0);
+
+        // the broker sends request_id -1 when it closes a producer
+        message_tx
+            .unbounded_send(Ok(super::messages::close_producer(1, u64::MAX)))
+            .unwrap();
+
+        let msg = tokio::time::timeout(wait, pending).await.unwrap().unwrap();
+        assert!(msg.command.close_producer.is_some());
+        assert!(closed_producers.lock().unwrap().contains(&1));
+        // a send registered after the close does not wait for a receipt either
+        tokio::time::timeout(wait, send(1, 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tokio::time::timeout(wait, other_producer).await.is_err());
+
+        // re-creating the producer forgets the close
+        registrations_tx
+            .unbounded_send(Register::Producer { producer_id: 1 })
+            .unwrap();
+        assert!(tokio::time::timeout(wait, send(1, 2)).await.is_err());
+        assert!(!closed_producers.lock().unwrap().contains(&1));
+        assert!(!error.is_set());
     }
 
     struct TestAuthentication {
