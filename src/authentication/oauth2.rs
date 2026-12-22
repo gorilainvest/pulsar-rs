@@ -15,7 +15,6 @@ use oauth2::{
     AuthType::RequestBody,
     AuthUrl, ClientId, ClientSecret, RequestTokenError, Scope, TokenResponse, TokenUrl,
 };
-use openidconnect::{core::CoreProviderMetadata, IssuerUrl};
 use serde::Deserialize;
 use url::Url;
 
@@ -36,6 +35,45 @@ pub struct OAuth2Params {
     pub credentials_url: String,
     pub audience: Option<String>,
     pub scope: Option<String>,
+}
+
+/// The part of the OpenID Connect discovery document that the client uses.
+#[derive(Deserialize)]
+struct ProviderMetadata {
+    issuer: String,
+    token_endpoint: Option<TokenUrl>,
+}
+
+impl ProviderMetadata {
+    /// Reads `<issuer>/.well-known/openid-configuration`.
+    async fn discover(
+        issuer_url: &str,
+        client: &reqwest::Client,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let issuer = Url::parse(issuer_url)?;
+        let base = issuer.as_str();
+        let discovery_url = Url::parse(&format!(
+            "{}/.well-known/openid-configuration",
+            base.strip_suffix('/').unwrap_or(base)
+        ))?;
+
+        let response = client
+            .get(discovery_url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let body = response.error_for_status()?.bytes().await?;
+        let metadata: ProviderMetadata = serde_json::from_slice(&body)?;
+
+        // compared as URLs, where `https://host` and `https://host/` are equal
+        if Url::parse(&metadata.issuer)? != issuer {
+            return Err(Box::from(format!(
+                "unexpected issuer [{}], expected [{issuer}]",
+                metadata.issuer
+            )));
+        }
+        Ok(metadata)
+    }
 }
 
 impl Display for OAuth2Params {
@@ -237,14 +275,10 @@ impl OAuth2Authentication {
             Some(url) => Ok(url.clone()),
             None => {
                 let client = reqwest::Client::new();
-                let metadata = CoreProviderMetadata::discover_async(
-                    IssuerUrl::from_url(Url::parse(self.params.issuer_url.as_str())?),
-                    &client,
-                )
-                .await?;
-                if let Some(token_endpoint) = metadata.token_endpoint() {
+                let metadata = ProviderMetadata::discover(&self.params.issuer_url, &client).await?;
+                if let Some(token_endpoint) = metadata.token_endpoint {
                     self.token_url = Some(token_endpoint.clone());
-                    return Ok(token_endpoint.clone());
+                    return Ok(token_endpoint);
                 } else {
                     return Err(Box::from("token url not exists"));
                 }
@@ -307,11 +341,15 @@ impl OAuth2Authentication {
 
 #[cfg(test)]
 mod tests {
-    use oauth2::TokenUrl;
+    use oauth2::{reqwest, TokenUrl};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
 
     use crate::{
         authentication::{
-            oauth2::{OAuth2Authentication, OAuth2Params, OAuth2PrivateParams},
+            oauth2::{OAuth2Authentication, OAuth2Params, OAuth2PrivateParams, ProviderMetadata},
             Authentication,
         },
         error::{AuthenticationError, ConnectionError},
@@ -330,6 +368,80 @@ mod tests {
         assert_eq!(private_params.client_secret, "client-secret");
         assert_eq!(private_params.client_email, None);
         assert_eq!(private_params.issuer_url, None);
+    }
+
+    /// Discovers `<server><path>` on a local server that answers one request with `status` and
+    /// `body`, where `{server}` is the address of the server. Returns the requested path and the
+    /// token endpoint.
+    async fn discover(
+        path: &str,
+        status: &str,
+        body: &str,
+    ) -> (String, Result<Option<String>, String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let body = body.replace("{server}", &server);
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let request = String::from_utf8(request).unwrap();
+            request.split_whitespace().nth(1).unwrap().to_owned()
+        };
+
+        let issuer_url = format!("{server}{path}");
+        let client = reqwest::Client::new();
+        let (requested, metadata) =
+            tokio::join!(serve, ProviderMetadata::discover(&issuer_url, &client));
+        let token_endpoint = metadata
+            .map(|m| m.token_endpoint.map(|url| url.replace(&server, "")))
+            .map_err(|e| e.to_string());
+        (requested, token_endpoint)
+    }
+
+    #[tokio::test]
+    async fn discovers_the_token_endpoint() {
+        const PATH: &str = "/.well-known/openid-configuration";
+        let found = Ok(Some("/oauth/token".to_string()));
+
+        // the trailing slash of the issuer makes no difference
+        for issuer in ["", "/"] {
+            for reported in ["{server}", "{server}/"] {
+                let body = format!(
+                    r#"{{"issuer":"{reported}","token_endpoint":"{{server}}/oauth/token","jwks_uri":"{{server}}/jwks"}}"#
+                );
+                let result = discover(issuer, "200 OK", &body).await;
+                assert_eq!(result, (PATH.to_string(), found.clone()));
+            }
+        }
+
+        let body = r#"{"issuer":"{server}/realm","token_endpoint":"{server}/oauth/token"}"#;
+        let result = discover("/realm", "200 OK", body).await;
+        assert_eq!(result, (format!("/realm{PATH}"), found));
+
+        let (_, result) = discover("/", "200 OK", r#"{"issuer":"{server}/"}"#).await;
+        assert_eq!(result, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_invalid_discovery_document() {
+        let body = r#"{"issuer":"https://other.example/","token_endpoint":"{server}/token"}"#;
+        let (_, result) = discover("/", "200 OK", body).await;
+        assert!(result.unwrap_err().contains("unexpected issuer"));
+
+        let (_, result) = discover("/", "200 OK", "<html>").await;
+        assert!(result.is_err());
+
+        let body = r#"{"issuer":"{server}/","token_endpoint":"{server}/token"}"#;
+        let (_, result) = discover("/", "500 Internal Server Error", body).await;
+        assert!(result.unwrap_err().contains("500"));
     }
 
     #[tokio::test]
