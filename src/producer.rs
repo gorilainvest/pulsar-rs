@@ -2092,6 +2092,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_creation_does_not_leave_a_producer_on_the_broker() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("producer_dropped_creation_{}", rand::random::<u32>());
+        let _kept = pulsar.producer().with_topic(&topic).build().await.unwrap();
+
+        // dropped at different points: before, while and after the broker creates the producer
+        let mut dropped = 0;
+        for i in 0..150 {
+            let creation = pulsar.producer().with_topic(&topic).build();
+            let limit = Duration::from_micros(200 + 40 * i);
+            dropped += u32::from(tokio::time::timeout(limit, creation).await.is_err());
+        }
+        assert!(dropped > 0);
+
+        let url = format!("http://127.0.0.1:8080/admin/v2/persistent/public/default/{topic}/stats");
+        let mut producers = 0;
+        for _ in 0..50 {
+            let body = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+            let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            producers = stats["publishers"].as_array().unwrap().len();
+            if producers == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{producers} producers after {dropped} dropped creations, expected 1");
+    }
+
+    #[tokio::test]
     async fn producer_resends_pending_messages_after_topic_unload() {
         use crate::{consumer::Consumer, OperationRetryOptions};
 
