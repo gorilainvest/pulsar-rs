@@ -431,6 +431,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logs_in_at_the_discovered_token_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let mut auth = OAuth2Authentication {
+            params: OAuth2Params {
+                issuer_url: server.clone(),
+                credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
+                audience: Some("pulsar".to_string()),
+                scope: None,
+            },
+            private_params: None,
+            token_url: None,
+            token: None,
+        };
+
+        let mut requests = Vec::new();
+        let identity_provider = async {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap().into());
+                }
+                let length = request
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |l| l.parse().unwrap());
+                let mut form = vec![0; length];
+                socket.read_exact(&mut form).await.unwrap();
+
+                let target = request.split(" HTTP").next().unwrap().to_string();
+                let body = if target.starts_with("GET") {
+                    format!(r#"{{"issuer":"{server}","token_endpoint":"{server}/oauth/token"}}"#)
+                } else {
+                    // expires at once, so that each connection needs a new token
+                    r#"{"access_token":"the-token","token_type":"bearer","expires_in":0}"#.into()
+                };
+                requests.push((target, String::from_utf8(form).unwrap()));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        let two_logins = async {
+            auth.initialize().await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(auth.auth_data().await.unwrap(), b"the-token");
+            }
+        };
+        tokio::select! {
+            () = identity_provider => {}
+            () = two_logins => {}
+        }
+
+        let targets: Vec<_> = requests.iter().map(|(target, _)| target.as_str()).collect();
+        assert_eq!(
+            targets,
+            [
+                "GET /.well-known/openid-configuration",
+                "POST /oauth/token",
+                "POST /oauth/token"
+            ],
+            "the endpoint is discovered once, and every token comes from it"
+        );
+        let mut form: Vec<_> = requests[1].1.split('&').collect();
+        form.sort_unstable();
+        assert_eq!(
+            form,
+            [
+                "audience=pulsar",
+                "client_id=id",
+                "client_secret=secret",
+                "grant_type=client_credentials"
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn rejects_an_invalid_discovery_document() {
         let body = r#"{"issuer":"https://other.example/","token_endpoint":"{server}/token"}"#;
         let (_, result) = discover("/", "200 OK", body).await;
