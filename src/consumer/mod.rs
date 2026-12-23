@@ -1829,6 +1829,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_creation_does_not_leave_a_consumer_on_the_broker() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("consumer_dropped_creation_{}", rand::random::<u32>());
+        let consumer = || {
+            client
+                .consumer()
+                .with_topic(&topic)
+                .with_subscription("sub")
+                .build::<TestData>()
+        };
+        let _kept = consumer().await.unwrap();
+
+        crate::test_utils::drop_at_each_step(|| async {
+            consumer().await.unwrap();
+        })
+        .await;
+
+        let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+        wait_for_stat(&topic, consumers, 1).await;
+    }
+
+    #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
