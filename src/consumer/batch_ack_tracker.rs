@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use crate::{consumer::negative_ack_tracker::NegativeAckTracker, message::proto::MessageIdData};
 
 /// Limit for batches that stay incomplete, for example because the broker sent them to another
-/// consumer after a nack.
+/// consumer after a nack, or because the application never acks on a compacted topic.
 const MAX_BATCHES: usize = 50_000;
 
 /// The batches that are done only in part. A message is done once the application acked it, or once
-/// it is in the dead letter topic.
+/// it is in the dead letter topic. The messages that compaction removed are always done.
 ///
 /// The broker stores a batch as one entry, and an ack always covers the whole entry. Sent for the
 /// first acked message, it would lose the other messages if the application never gets to them.
@@ -21,7 +21,7 @@ pub(crate) struct BatchAckTracker {
 
 #[derive(Debug)]
 struct Batch {
-    /// of the newest message that is done
+    /// of the newest message that is done, or of the delivery that made the record
     generation: u64,
     /// one bit for each message
     acked: Vec<u64>,
@@ -48,17 +48,47 @@ impl BatchAckTracker {
 
     /// The broker sent this entry. If it sends an entry again after a nack or the resend delay,
     /// the application gets only the messages that it did not ack. In a new generation, it gets
-    /// all of them.
-    pub(crate) fn delivered(&mut self, entry_id: &MessageIdData) {
+    /// all of them. It never gets the messages that compaction removed, so they count as acked.
+    pub(crate) fn delivered(
+        &mut self,
+        entry_id: &MessageIdData,
+        generation: u64,
+        compacted_out: &[usize],
+    ) {
         let entry = entry_of(entry_id);
         let batch = self.batches.get(&entry);
         if batch.is_some_and(|batch| batch.generation < self.generation) {
             self.batches.remove(&entry);
         }
+        for index in compacted_out {
+            self.record(entry, Some(generation)).ack(*index, false);
+        }
+        self.drop_oldest_over_limit(entry);
+    }
+
+    /// The record of a batch. The generation is unknown if the application acks an id, which then
+    /// counts as a current one.
+    fn record(&mut self, entry: (u64, u64), generation: Option<u64>) -> &mut Batch {
+        // the message can be from an earlier consumer of this topic, with a higher generation
+        let generation = generation.unwrap_or(self.generation).min(self.generation);
+        let batch = self.batches.entry(entry).or_insert(Batch {
+            generation,
+            acked: Vec::new(),
+        });
+        batch.generation = batch.generation.max(generation);
+        batch
+    }
+
+    fn drop_oldest_over_limit(&mut self, newest: (u64, u64)) {
+        if self.batches.len() > MAX_BATCHES {
+            // the broker still has the batch, and sends it again after a reconnection
+            let oldest = self.batches.keys().find(|key| **key != newest).copied();
+            oldest.and_then(|oldest| self.batches.remove(&oldest));
+        }
     }
 
     /// Records that a message is done, and returns the id to ack on the broker, if any. The
-    /// generation is unknown if the application acks an id, which then counts as a current one.
+    /// generation is unknown if the application acks an id.
     pub(crate) fn ack(
         &mut self,
         message_id: &MessageIdData,
@@ -75,23 +105,12 @@ impl BatchAckTracker {
         };
 
         let entry_id = NegativeAckTracker::redelivery_message_id(message_id);
-        // the message can be from an earlier consumer of this topic, with a higher generation
-        let generation = generation.unwrap_or(self.generation).min(self.generation);
-        let batch = self.batches.entry(entry).or_insert(Batch {
-            generation,
-            acked: Vec::new(),
-        });
-        batch.generation = batch.generation.max(generation);
-        if batch.ack(index, cumulative) >= size {
+        if self.record(entry, generation).ack(index, cumulative) >= size {
             self.batches.remove(&entry);
             return Some(entry_id);
         }
+        self.drop_oldest_over_limit(entry);
 
-        if self.batches.len() > MAX_BATCHES {
-            // the broker still has the batch, and sends it again after a reconnection
-            let oldest = self.batches.keys().find(|key| **key != entry).copied();
-            oldest.and_then(|oldest| self.batches.remove(&oldest));
-        }
         // A cumulative ack still covers everything before the batch. Before the first entry of a
         // ledger this is entry -1, as in the Java client.
         cumulative.then(|| MessageIdData {
@@ -278,7 +297,7 @@ mod tests {
         // the application still had these
         assert_eq!(tracker.ack(&message(5, 1, 3), old, false), None);
         assert_eq!(tracker.ack(&message(5, 2, 3), old, false), None);
-        tracker.delivered(&entry(5));
+        tracker.delivered(&entry(5), tracker.generation(), &[]);
         assert!(acked(&tracker, 5).is_empty());
     }
 
@@ -288,19 +307,19 @@ mod tests {
             let mut tracker = BatchAckTracker::default();
             tracker.reconnected();
             let new = Some(tracker.generation());
-            tracker.delivered(&entry(5));
+            tracker.delivered(&entry(5), tracker.generation(), &[]);
             tracker.ack(&message(5, 0, 3), first, false);
             tracker.ack(&message(5, 2, 3), new, false);
 
             // the broker sends it again after a nack
-            tracker.delivered(&entry(5));
+            tracker.delivered(&entry(5), tracker.generation(), &[]);
             assert_eq!(acked(&tracker, 5), [0, 2]);
 
             tracker.reconnected();
             // from a consumer that reconnected more often than this one
             tracker.ack(&message(5, 0, 3), Some(9), false);
             tracker.took_over();
-            tracker.delivered(&entry(5));
+            tracker.delivered(&entry(5), tracker.generation(), &[]);
             assert!(acked(&tracker, 5).is_empty());
         }
     }
@@ -317,14 +336,35 @@ mod tests {
             assert_eq!(tracker.ack(&message(entry_id, 1, 3), old, false), None);
         }
         // the broker sends only one of them again, and then once more after a nack
-        tracker.delivered(&entry(6));
+        tracker.delivered(&entry(6), tracker.generation(), &[]);
         assert!(acked(&tracker, 6).is_empty());
         tracker.ack(&message(6, 0, 3), Some(tracker.generation()), false);
-        tracker.delivered(&entry(6));
+        tracker.delivered(&entry(6), tracker.generation(), &[]);
         assert_eq!(acked(&tracker, 6), [0]);
 
         let last = tracker.ack(&message(5, 2, 3), old, false);
         assert_eq!(last, Some(entry(5)));
+    }
+
+    #[test]
+    fn messages_that_compaction_removed_count_as_acked() {
+        for last_ack_is_cumulative in [false, true] {
+            let mut tracker = BatchAckTracker::default();
+            tracker.delivered(&entry(5), tracker.generation(), &[0, 3]);
+            tracker.took_over();
+            tracker.delivered(&entry(5), tracker.generation(), &[0, 3]);
+            assert_eq!(tracker.ack(&message(5, 1, 4), None, false), None);
+            tracker.nack(&message(5, 1, 4));
+            tracker.delivered(&entry(5), tracker.generation(), &[0, 3]);
+            assert_eq!(acked(&tracker, 5), [0, 3]);
+
+            if !last_ack_is_cumulative {
+                assert_eq!(tracker.ack(&message(5, 1, 4), None, false), None);
+            }
+            let last = tracker.ack(&message(5, 2, 4), None, last_ack_is_cumulative);
+            assert_eq!(last, Some(entry(5)));
+            assert!(tracker.batches.is_empty());
+        }
     }
 
     #[test]
@@ -335,10 +375,19 @@ mod tests {
         }
         assert_eq!(tracker.batches.len(), MAX_BATCHES);
         assert!(!tracker.is_partly_acked(&entry(1)));
+        // a batch that is complete at once needs no place
+        let single = tracker.ack(&message(MAX_BATCHES as u64 + 2, 0, 1), None, false);
+        assert_eq!(single, Some(entry(MAX_BATCHES as u64 + 2)));
+        assert!(tracker.is_partly_acked(&entry(2)));
         // also a batch that is older than all others can complete
         assert_eq!(tracker.ack(&message(0, 0, 2), None, false), None);
         let last = tracker.ack(&message(0, 1, 2), None, false);
         assert_eq!(last, Some(entry(0)));
+
+        for entry_id in 1..=MAX_BATCHES as u64 + 1 {
+            tracker.delivered(&entry(entry_id), tracker.generation(), &[0]);
+        }
+        assert_eq!(tracker.batches.len(), MAX_BATCHES);
     }
 
     #[test]
@@ -349,7 +398,7 @@ mod tests {
         assert_eq!(tracker.ack(&message(1, 0, 3), Some(0), false), None);
         assert_eq!(tracker.ack(&message(1, 1, 3), None, false), None);
 
-        tracker.delivered(&entry(1));
+        tracker.delivered(&entry(1), tracker.generation(), &[]);
         assert!(tracker.is_acked(&message(1, 1, 3)));
     }
 }

@@ -29,6 +29,16 @@ impl BatchedMessageIterator {
             current_index: 0,
         })
     }
+
+    /// The indexes of the messages that compaction removed from the batch. The broker keeps an
+    /// empty message in the place of each one.
+    pub(crate) fn compacted_out(&self) -> Vec<usize> {
+        let messages = self.messages.as_slice().iter().enumerate();
+        messages
+            .filter(|(_, message)| message.metadata.compacted_out())
+            .map(|(index, _)| index)
+            .collect()
+    }
 }
 
 impl Iterator for BatchedMessageIterator {
