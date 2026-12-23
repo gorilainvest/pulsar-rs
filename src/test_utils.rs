@@ -94,3 +94,23 @@ pub(crate) async fn subscription_stats(topic_name: &str, subscription: &str) -> 
     let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
     stats["subscriptions"][subscription].clone()
 }
+
+/// Compacts a topic, and waits until the broker is done.
+#[cfg(test)]
+pub(crate) async fn compact_topic(topic_name: &str) {
+    let url =
+        format!("http://127.0.0.1:8080/admin/v2/persistent/public/default/{topic_name}/compaction");
+    let response = reqwest::Client::new().put(&url).send().await.unwrap();
+    assert!(response.status().is_success());
+
+    let mut last = serde_json::Value::Null;
+    for _ in 0..100 {
+        let body = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+        last = serde_json::from_slice(&body).unwrap();
+        if last["status"] == "SUCCESS" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the compaction is not done after 10 s: {last}");
+}
