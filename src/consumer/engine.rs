@@ -39,6 +39,7 @@ use crate::{
     Error, Executor, Payload, Pulsar,
 };
 
+const UNACKED_REDELIVERY_TICK_INTERVAL: Duration = Duration::from_millis(500);
 const SYSTEM_PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
 const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
 
@@ -216,9 +217,39 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }))
     }
 
+    /// Asks for the redelivery of the unacked messages at regular intervals.
+    ///
+    /// The ticker stops with the engine, and does not keep it alive when the application drops
+    /// the consumer.
+    fn start_unacked_redelivery_ticker(&self) -> Result<(), ()> {
+        let mut event_tx = self.event_tx.clone();
+        let mut interval = self
+            .client
+            .executor
+            .interval(UNACKED_REDELIVERY_TICK_INTERVAL);
+        self.client.executor.spawn(Box::pin(async move {
+            while interval.next().await.is_some() {
+                if event_tx
+                    .send(InternalEngineEvent::EngineMessage(Some(
+                        InternalEngineMessage::UnackedRedelivery,
+                    )))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }))
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn engine(&mut self) -> Result<(), Error> {
         debug!("starting the consumer engine for topic {}", self.topic);
+
+        if self.unacked_message_redelivery_delay.is_some() {
+            self.start_unacked_redelivery_ticker()
+                .map_err(|()| Error::Executor)?;
+        }
 
         loop {
             if !self.connection.is_valid() {

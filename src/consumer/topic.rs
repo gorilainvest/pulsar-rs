@@ -6,13 +6,12 @@ use std::{
         Arc,
     },
     task::{Context, Poll},
-    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
 use futures::{
     channel::{mpsc, oneshot},
-    FutureExt, SinkExt, Stream, StreamExt,
+    FutureExt, SinkExt, Stream,
 };
 
 use crate::{
@@ -88,25 +87,6 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
 
         let (engine_tx, engine_rx) = mpsc::unbounded();
 
-        if unacked_message_redelivery_delay.is_some() {
-            let mut redelivery_tx = engine_tx.clone();
-            let mut interval = client.executor.interval(Duration::from_millis(500));
-            let res = client.executor.spawn(Box::pin(async move {
-                while interval.next().await.is_some() {
-                    if redelivery_tx
-                        .send(InternalEngineMessage::UnackedRedelivery)
-                        .await
-                        .is_err()
-                    {
-                        // Consumer shut down - stop ticker
-                        break;
-                    }
-                }
-            }));
-            if res.is_err() {
-                return Err(Error::Executor);
-            }
-        }
         let receiver_queue_size = options.receiver_queue_size.unwrap_or(1000);
         let (tx, rx) = mpsc::channel(receiver_queue_size as usize);
         let mut c = ConsumerEngine::new(
