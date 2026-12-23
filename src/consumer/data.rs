@@ -9,7 +9,9 @@ use crate::{
 };
 
 pub type MessageIdDataReceiver = mpsc::Receiver<Result<(MessageIdData, Payload), Error>>;
-pub(crate) type InternalMessageIdDataResult = Result<(MessageIdData, Payload, Option<u32>), Error>;
+/// a message with its redelivery count and its generation, see `BatchAckTracker::generation`
+pub(crate) type InternalMessageIdDataResult =
+    Result<(MessageIdData, Payload, Option<u32>, u64), Error>;
 pub(crate) type InternalMessageIdDataSender = mpsc::Sender<InternalMessageIdDataResult>;
 pub(crate) type InternalMessageIdDataReceiver = mpsc::Receiver<InternalMessageIdDataResult>;
 
@@ -33,7 +35,8 @@ pub(crate) enum InternalEngineEvent<Exe: Executor> {
 pub(crate) enum InternalEngineMessage<Exe: Executor> {
     /// the application took the message from the receive queue: its resend delay starts
     Received(MessageIdData),
-    Ack(MessageIdData, bool),
+    /// the generation of the message, if known, and whether the ack is cumulative
+    Ack(MessageIdData, Option<u64>, bool),
     Nack(MessageIdData, Option<u32>),
     NegativeAckRedelivery,
     UnackedRedelivery,
