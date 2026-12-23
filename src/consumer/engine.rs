@@ -1077,6 +1077,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         let entry_id = message.message_id.clone();
         let mut dead_lettered = false;
+        let mut dead_letter_failure = None;
         let payloads = if payload.metadata.num_messages_in_batch.is_some() {
             BatchedMessageIterator::new(message.message_id, payload)?.collect()
         } else {
@@ -1137,22 +1138,30 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         Ok(receipt) => receipt.await,
                         Err(e) => Err(e),
                     };
-                    if let Err(e) = sent {
-                        // try the whole entry again later
-                        let delay =
-                            self.dead_letter_pause
-                                .send_failed(&e, attempts, Instant::now());
-                        self.postpone_dead_letter(entry_id, redelivery_count, delay)
-                            .await;
-                        return Err(e);
-                    }
                     dead_lettered = true;
+                    if let Err(e) = sent {
+                        // the topic refused only this message: the others can still go
+                        let refused = is_message_refused(&e);
+                        dead_letter_failure = Some((e, attempts, redelivery_count));
+                        if !refused {
+                            break;
+                        }
+                    }
                 }
                 _ => {
                     self.deliveries
                         .push_back(Ok((message_id, payload, redelivery_count)));
                 }
             }
+        }
+        if let Some((e, attempts, redelivery_count)) = dead_letter_failure {
+            // try the whole entry again later
+            let delay = self
+                .dead_letter_pause
+                .send_failed(&e, attempts, Instant::now());
+            self.postpone_dead_letter(entry_id, redelivery_count, delay)
+                .await;
+            return Err(e);
         }
         // all messages of an entry have the same redelivery count, and one ack covers them all:
         // acked before the last one is sent, the others would be lost if a later send fails

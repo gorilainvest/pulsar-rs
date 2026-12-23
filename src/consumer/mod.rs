@@ -1673,7 +1673,11 @@ mod tests {
         let client = crate::test_utils::new_pulsar().await;
         let topic = format!("dead_letter_refused_message_{}", rand::random::<u32>());
         let dead_letter_topic = format!("{topic}_dlq");
-        let messages = [test_data(&topic, 0), test_data(&"x".repeat(5000), 1)];
+        let messages = [
+            test_data(&topic, 0),
+            test_data(&"x".repeat(5000), 1),
+            test_data(&topic, 2),
+        ];
         refuse_large_messages(&client, &dead_letter_topic, &messages[1]).await;
         let mut dead_letters: Consumer<TestData, _> = client
             .consumer()
@@ -1686,7 +1690,7 @@ mod tests {
         // without a nack delay, only the delay after a failure limits the attempts
         let mut consumer =
             nack_batch_to_dead_letters(&client, &topic, &messages, Duration::ZERO).await;
-        for msg in 2..5 {
+        for msg in 3..6 {
             let receipt = client.send(&topic, &test_data(&topic, msg)).await.unwrap();
             receipt.await.unwrap();
         }
@@ -1707,7 +1711,8 @@ mod tests {
                 _ = &mut end => break,
             }
         }
-        assert!(moved.is_superset(&(2..5).collect()), "moved {moved:?}");
+        // also those of the same batch
+        assert_eq!(moved, [0, 2, 3, 4, 5].into(), "moved");
         // after 0, 1 and 3 seconds
         assert!((2..=3).contains(&failures), "{failures} attempts");
     }
