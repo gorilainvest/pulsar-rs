@@ -1239,6 +1239,80 @@ mod tests {
         panic!("the broker still reports {last:?} after 5 s, expected {expected}");
     }
 
+    /// Receives 3 messages of 50 with a receive queue of 5, and waits until the queue is full.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn consumer_with_full_receive_queue(
+        client: &Pulsar<TokioExecutor>,
+        prefix: &str,
+    ) -> (
+        String,
+        Consumer<TestData, TokioExecutor>,
+        Vec<Message<TestData>>,
+    ) {
+        let topic = topic_with_messages(client, prefix, 50, None).await;
+        let mut consumer = new_consumer(client, &topic, SubType::Exclusive, 5, None).await;
+        let mut received = Vec::new();
+        for _ in 0..3 {
+            received.push(
+                recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        (topic, consumer, received)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn full_receive_queue_does_not_delay_acks_and_close() {
+        let client = crate::test_utils::new_pulsar().await;
+        let (topic, mut consumer, received) =
+            consumer_with_full_receive_queue(&client, "full_queue_acks").await;
+
+        for msg in &received {
+            consumer.ack(msg).await.unwrap();
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 47).await;
+
+        timeout(Duration::from_secs(5), consumer.close())
+            .await
+            .expect("close() waits for the receive queue")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn acks_are_sent_when_a_consumer_with_a_full_receive_queue_is_dropped() {
+        let client = crate::test_utils::new_pulsar().await;
+        let (topic, mut consumer, received) =
+            consumer_with_full_receive_queue(&client, "full_queue_drop").await;
+
+        for msg in &received {
+            consumer.ack(msg).await.unwrap();
+        }
+        drop(consumer);
+        wait_for_stat(&topic, |s| Some(s["consumers"].as_array()?.len() as u64), 0).await;
+
+        let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 1000, None).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(msg.deserialize().unwrap().msg, 3);
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
@@ -1300,6 +1374,279 @@ mod tests {
         panic!(
             "{} tasks still run 5 s after the consumers were dropped, {before} before",
             tasks()
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn small_receive_queue_delivers_large_batches_once_and_in_order() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "full_queue_batches", 200, Some(50)).await;
+
+        let delay = Some(Duration::from_secs(60));
+        let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 5, delay).await;
+        for expected in 0..200 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+            consumer.ack(&msg).await.unwrap();
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        assert!(
+            timeout(Duration::from_millis(500), consumer.next())
+                .await
+                .is_err(),
+            "a message was delivered twice"
+        );
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn acks_of_a_partly_delivered_batch_do_not_lose_the_rest() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "partial_batch", 50, Some(50)).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 5, None).await;
+        for _ in 0..3 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            consumer.ack(&msg).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(consumer);
+        wait_for_stat(&topic, |s| Some(s["consumers"].as_array()?.len() as u64), 0).await;
+
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        for expected in 0..50 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn acked_messages_of_a_partly_delivered_batch_are_not_resent() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "partial_batch_resend", 50, Some(50)).await;
+        // the batch takes longer than the resend delay, one receive queue does not
+        let delay = Some(Duration::from_secs(2));
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 5, delay).await;
+        for expected in 0..50 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            consumer.ack(&msg).await.unwrap();
+        }
+        assert!(
+            recv_within(&mut consumer, Duration::from_secs(1))
+                .await
+                .is_err(),
+            "an acked message was sent again"
+        );
+    }
+
+    /// Receives and acks a backlog of `count` messages until nothing more comes. Returns how many
+    /// messages came more than once.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn duplicates_in_backlog(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+        topic: &str,
+        count: usize,
+    ) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        let mut received = 0;
+        loop {
+            // copies come right after the last message, a reconnection can take longer
+            let wait = if seen.len() < count { 20 } else { 2 };
+            let Ok(msg) = recv_within(consumer, Duration::from_secs(wait)).await else {
+                break;
+            };
+            // slower than the broker, so that the receive queue stays full
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            consumer.ack(&msg).await.unwrap();
+            seen.insert(msg.deserialize().unwrap().msg);
+            received += 1;
+        }
+        // the first message was received before
+        assert!(seen.len() >= count - 1, "only {} messages", seen.len());
+        wait_for_stat(topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        received - seen.len()
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn acks_wait_for_the_new_subscription_after_the_broker_closed_the_consumer() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "full_queue_unload", 500, None).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 10, None).await;
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        crate::test_utils::unload_topic("public", "default", &topic).await;
+
+        // the first message, the receive queue and the message that waits for it
+        let duplicates = duplicates_in_backlog(&mut consumer, &topic, 500).await;
+        assert!(duplicates <= 12, "{duplicates} duplicates");
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn reconnections_do_not_pile_up_messages_for_a_paused_application() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "full_queue_reconnect", 300, None).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 10, None).await;
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let address = client.lookup_topic(&topic).await.unwrap();
+            let connection = client.manager.get_connection(&address).await.unwrap();
+            connection.sender().simulate_writer_failure();
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let duplicates = duplicates_in_backlog(&mut consumer, &topic, 300).await;
+        assert!(duplicates <= 12, "{duplicates} duplicates");
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn reader_keeps_the_messages_it_holds_when_it_reconnects() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("reader_reconnect_{}", rand::random::<u32>());
+        // the default position is the end of the topic
+        let mut reader = client
+            .reader()
+            .with_topic(&topic)
+            .with_subscription("sub")
+            .with_options(ConsumerOptions::default().with_receiver_queue_size(5))
+            .into_reader::<TestData>()
+            .await
+            .unwrap();
+        let mut producer = client.producer().with_topic(&topic).build().await.unwrap();
+        for msg in 0..50 {
+            let message = test_data(&topic, msg);
+            let receipt = producer.send_non_blocking(&message).await.unwrap();
+            receipt.await.unwrap();
+        }
+        // the broker sent everything: the client holds what does not fit in the receive queue
+        wait_for_stat(&topic, |s| s["msgOutCounter"].as_u64(), 50).await;
+        crate::test_utils::unload_topic("public", "default", &topic).await;
+
+        for expected in 0..50 {
+            let msg = timeout(Duration::from_secs(10), reader.next())
+                .await
+                .unwrap_or_else(|_| panic!("message {expected} never arrives"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn paused_application_gets_no_more_messages_from_the_broker() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "paused_flow", 50, Some(50)).await;
+        // the batch uses all permits, and most of it waits for the receive queue
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(&topic)
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Exclusive)
+            .with_batch_size(10)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_receiver_queue_size(5)
+                    .with_initial_position(InitialPosition::Earliest),
+            )
+            .build()
+            .await
+            .unwrap();
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        let mut producer = client.producer().with_topic(&topic).build().await.unwrap();
+        let message = test_data(&topic, 50);
+        let receipt = producer.send_non_blocking(&message).await.unwrap();
+        receipt.await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let stats = crate::test_utils::subscription_stats(&topic, "sub").await;
+        assert_eq!(stats["msgOutCounter"], 50);
+
+        for expected in 1..=50 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn time_in_the_receive_queue_does_not_count_as_resend_delay() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "resend_queue_time", 20, None).await;
+        let delay = Some(Duration::from_secs(1));
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, delay).await;
+        // the application is busy for longer than the delay, and acks at once afterwards
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        for expected in 0..20 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+            consumer.ack(&msg).await.unwrap();
+        }
+        assert!(
+            recv_within(&mut consumer, Duration::from_secs(2))
+                .await
+                .is_err(),
+            "a message was sent again although it was acked at once"
         );
     }
 
