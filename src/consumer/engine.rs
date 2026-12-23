@@ -1384,6 +1384,61 @@ mod tests {
         message::proto::MessageIdData,
     };
 
+    /// The client looks a topic up again without a limit, so only the time limit ends the attempt.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn dead_letter_fails_while_its_topic_has_no_broker() {
+        use crate::producer::tests::{NotReadyAfterClose, Refused};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("pulsar://{}", listener.local_addr().unwrap());
+        let broker = NotReadyAfterClose::new(Refused::Lookup);
+        broker.closed.store(true, Ordering::SeqCst);
+        let broker_url = url.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(broker.clone().serve(stream, broker_url.clone()));
+            }
+        });
+        let client: Pulsar<_> = Pulsar::builder(url, crate::TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: Duration::from_millis(500),
+                retry_delay: Duration::from_millis(50),
+                max_retries: None,
+            })
+            .build()
+            .await
+            .unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        let mut engine = ConsumerEngine::new(
+            client,
+            connection,
+            "persistent://public/default/topic".to_string(),
+            "sub".to_string(),
+            SubType::Shared,
+            1,
+            None,
+            mpsc::channel(10).0,
+            mpsc::unbounded().1,
+            mpsc::unbounded().1,
+            10,
+            None,
+            None,
+            None,
+            None,
+            ConsumerOptions::default(),
+        );
+
+        let topic = "persistent://public/default/dead-letters".to_string();
+        let sent = engine.send_dead_letter(topic, Message::default());
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(sent.expect("the consumer still waits").is_err());
+    }
+
     /// The connection dies before the first loop iteration, the reconnection fails, and the
     /// application dropped the consumer.
     #[tokio::test]

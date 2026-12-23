@@ -3,7 +3,7 @@ use std::{io::ErrorKind, sync::Arc, time::Instant};
 use futures::channel::mpsc::{self, UnboundedReceiver};
 
 use crate::{
-    connection::Connection,
+    connection::{Connection, ConnectionSender},
     error::{ConnectionError, ConsumerError},
     message::Message,
     proto, BrokerAddress, ConsumerOptions, Error, Executor, ProducerOptions, Pulsar, SubType,
@@ -90,6 +90,63 @@ pub async fn handle_retry_error<Exe: Executor>(
     Ok(())
 }
 
+/// Closes a producer or a consumer if its creation is dropped or times out: the broker may create it
+/// anyway, and keep it until the connection closes.
+struct CreationGuard<Exe: Executor> {
+    connection: Arc<Connection<Exe>>,
+    id: u64,
+    close: fn(&ConnectionSender<Exe>, u64),
+    /// whether an attempt waits for its answer
+    waiting: bool,
+    /// whether an attempt on this connection timed out, so the broker may still work on it
+    timed_out: bool,
+}
+
+impl<Exe: Executor> CreationGuard<Exe> {
+    fn new(
+        connection: &Arc<Connection<Exe>>,
+        id: u64,
+        close: fn(&ConnectionSender<Exe>, u64),
+    ) -> Self {
+        CreationGuard {
+            connection: connection.clone(),
+            id,
+            close,
+            waiting: false,
+            timed_out: false,
+        }
+    }
+
+    /// Closes what an earlier attempt left on another connection. What it left on this one stays
+    /// open: until the broker finished that attempt, a close would make it refuse a consumer
+    /// (`UnknownError`) or an exclusive producer (`ProducerFenced`), which is not tried again.
+    fn start(&mut self, connection: &Arc<Connection<Exe>>) {
+        if !Arc::ptr_eq(&self.connection, connection) {
+            *self = Self::new(connection, self.id, self.close);
+        }
+        self.waiting = true;
+    }
+
+    fn failed(&mut self, error: &ConnectionError) {
+        self.waiting = false;
+        self.timed_out |=
+            matches!(error, ConnectionError::Io(e) if e.kind() == ErrorKind::TimedOut);
+    }
+
+    fn succeeded(&mut self) {
+        self.waiting = false;
+        self.timed_out = false;
+    }
+}
+
+impl<Exe: Executor> Drop for CreationGuard<Exe> {
+    fn drop(&mut self) {
+        if self.waiting || self.timed_out {
+            (self.close)(self.connection.sender(), self.id);
+        }
+    }
+}
+
 /// Subscribes the consumer and asks the broker for the first `batch_size` messages.
 pub async fn retry_subscribe_consumer<Exe: Executor>(
     client: &Pulsar<Exe>,
@@ -150,6 +207,7 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
 ) -> Result<UnboundedReceiver<Message>, Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let (resolver, messages) = mpsc::unbounded();
+    let mut guard = CreationGuard::new(connection, consumer_id, ConnectionSender::abandon_consumer);
     let mut current_retries = 0u32;
     let start = Instant::now();
 
@@ -159,6 +217,7 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
             connection.id(),
             addr.url,
         );
+        guard.start(connection);
         match connection
             .sender()
             .subscribe(
@@ -173,6 +232,7 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
             .await
         {
             Ok(_) => {
+                guard.succeeded();
                 if current_retries > 0 {
                     let dur = (Instant::now() - start).as_secs();
                     info!(
@@ -183,6 +243,7 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
                 break;
             }
             Err(err) => {
+                guard.failed(&err);
                 handle_retry_error(
                     client,
                     connection,
@@ -201,22 +262,6 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
     Ok(messages)
 }
 
-/// Closes a producer if its creation is dropped before the end, for example by a timeout: the broker
-/// would create it anyway, and keep it until the connection closes.
-struct CreationGuard<Exe: Executor> {
-    connection: Arc<Connection<Exe>>,
-    producer_id: u64,
-    finished: bool,
-}
-
-impl<Exe: Executor> Drop for CreationGuard<Exe> {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.connection.sender().abandon_producer(self.producer_id);
-        }
-    }
-}
-
 pub async fn retry_create_producer<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
@@ -228,6 +273,7 @@ pub async fn retry_create_producer<Exe: Executor>(
     keep_retrying: impl Fn() -> bool,
 ) -> Result<(String, Option<Vec<u8>>), Error> {
     *connection = client.manager.get_connection(&addr).await?;
+    let mut guard = CreationGuard::new(connection, producer_id, ConnectionSender::abandon_producer);
     let mut current_retries = 0u32;
     let start = Instant::now();
 
@@ -237,11 +283,7 @@ pub async fn retry_create_producer<Exe: Executor>(
             connection.id(),
             addr.url,
         );
-        let mut guard = CreationGuard {
-            connection: connection.clone(),
-            producer_id,
-            finished: false,
-        };
+        guard.start(connection);
         match connection
             .sender()
             .create_producer(
@@ -300,11 +342,11 @@ pub async fn retry_create_producer<Exe: Executor>(
                         current_retries + 1,
                     );
                 }
-                guard.finished = true;
+                guard.succeeded();
                 return Ok((partial_success.producer_name, schema_version));
             }
             Err(err) => {
-                guard.finished = true;
+                guard.failed(&err);
                 handle_retry_error(
                     client,
                     connection,
