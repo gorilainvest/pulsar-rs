@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -164,6 +164,39 @@ enum ConnectionStatus<Exe: Executor> {
     Connecting(Vec<oneshot::Sender<Result<Arc<Connection<Exe>>, ConnectionError>>>),
 }
 
+type Connections<Exe> = SyncMutex<HashMap<BrokerAddress, ConnectionStatus<Exe>>>;
+
+fn lock<Exe: Executor>(
+    connections: &Connections<Exe>,
+) -> MutexGuard<'_, HashMap<BrokerAddress, ConnectionStatus<Exe>>> {
+    connections.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes the `Connecting` entry of a broker when the future that opens the connection is
+/// dropped before it finishes, for example by a timeout in the application.
+///
+/// Nothing else would ever remove that entry, and every later request for the broker would wait
+/// on it. Removing it also drops the channels of the tasks that already wait, which makes them
+/// open the connection themselves.
+struct ConnectingGuard<'a, Exe: Executor> {
+    connections: &'a Connections<Exe>,
+    broker: &'a BrokerAddress,
+    finished: bool,
+}
+
+impl<Exe: Executor> Drop for ConnectingGuard<'_, Exe> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut connections = lock(self.connections);
+        if let Some(ConnectionStatus::Connecting(_)) = connections.get(self.broker) {
+            debug!("connection attempt to {} was dropped", self.broker.url);
+            connections.remove(self.broker);
+        }
+    }
+}
+
 /// Look up broker addresses for topics and partitioned topics
 ///
 /// The ConnectionManager object provides a single interface to start
@@ -174,7 +207,7 @@ pub struct ConnectionManager<Exe: Executor> {
     pub url: Url,
     pub(crate) auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
     pub(crate) executor: Arc<Exe>,
-    connections: Arc<Mutex<HashMap<BrokerAddress, ConnectionStatus<Exe>>>>,
+    connections: Arc<Connections<Exe>>,
     connection_retry_options: ConnectionRetryOptions,
     pub(crate) operation_retry_options: OperationRetryOptions,
     pub(crate) tls_options: TlsOptions,
@@ -242,7 +275,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             url: url.clone(),
             auth,
             executor,
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            connections: Arc::new(SyncMutex::new(HashMap::new())),
             connection_retry_options,
             operation_retry_options,
             tls_options,
@@ -288,48 +321,47 @@ impl<Exe: Executor> ConnectionManager<Exe> {
         broker: &BrokerAddress,
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
         trace!("Looking for connection to {}...", broker.url);
-        let rx = {
-            let mut conns = self.connections.lock().await;
-            match conns.get_mut(broker) {
-                None => {
-                    trace!("[] no connection for {}", broker.url);
-                    None
-                }
-                Some(ConnectionStatus::Connected { conn, last_used }) => {
-                    if conn.is_valid() {
-                        trace!("[connected] returning valid connection for {}", broker.url);
-                        // Update last_used timestamp to prevent premature cleanup
-                        *last_used = Instant::now();
-                        return Ok(conn.clone());
-                    } else {
-                        warn!("[connected] invalid connection for {}", broker.url);
+        loop {
+            let rx = {
+                let mut conns = lock(&self.connections);
+                match conns.get_mut(broker) {
+                    None => {
+                        trace!("[] no connection for {}", broker.url);
                         None
                     }
+                    Some(ConnectionStatus::Connected { conn, last_used }) => {
+                        if conn.is_valid() {
+                            trace!("[connected] returning valid connection for {}", broker.url);
+                            // Update last_used timestamp to prevent premature cleanup
+                            *last_used = Instant::now();
+                            return Ok(conn.clone());
+                        } else {
+                            warn!("[connected] invalid connection for {}", broker.url);
+                            None
+                        }
+                    }
+                    Some(ConnectionStatus::Connecting(ref mut v)) => {
+                        let (tx, rx) = oneshot::channel();
+                        debug!(
+                            "[connecting...] existing pending connection to {}",
+                            broker.url
+                        );
+                        v.push(tx);
+                        Some(rx)
+                    }
                 }
-                Some(ConnectionStatus::Connecting(ref mut v)) => {
-                    let (tx, rx) = oneshot::channel();
-                    debug!(
-                        "[connecting...] existing pending connection to {}",
-                        broker.url
-                    );
-                    v.push(tx);
-                    Some(rx)
-                }
-            }
-        };
+            };
 
-        match rx {
-            None => {
+            let Some(rx) = rx else {
                 info!("No existing connection, creating new for {}", broker.url);
-                self.connect(broker.clone()).await
+                return self.connect(broker.clone()).await;
+            };
+            // an error means that the task opening the connection was dropped: look again, and
+            // open it from here if no other task does
+            if let Ok(res) = rx.await {
+                debug!("Connection found for {}", broker.url);
+                return res;
             }
-            Some(rx) => match rx.await {
-                Ok(res) => {
-                    debug!("Connection found for {}", broker.url);
-                    res
-                }
-                Err(_) => Err(ConnectionError::Canceled),
-            },
         }
     }
 
@@ -338,33 +370,41 @@ impl<Exe: Executor> ConnectionManager<Exe> {
         &self,
         broker: &BrokerAddress,
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
-        let rx = {
-            match self
-                .connections
-                .lock()
-                .await
+        loop {
+            let rx = match lock(&self.connections)
                 .entry(broker.clone())
                 .or_insert_with(|| ConnectionStatus::Connecting(Vec::new()))
             {
-                ConnectionStatus::Connecting(ref mut v) => {
-                    if v.is_empty() {
-                        None
-                    } else {
-                        let (tx, rx) = oneshot::channel();
-                        v.push(tx);
-                        Some(rx)
-                    }
+                ConnectionStatus::Connecting(ref mut v) if !v.is_empty() => {
+                    let (tx, rx) = oneshot::channel();
+                    v.push(tx);
+                    Some(rx)
                 }
-                ConnectionStatus::Connected { .. } => None,
-            }
-        };
-        if let Some(rx) = rx {
-            return match rx.await {
-                Ok(res) => res,
-                Err(_) => Err(ConnectionError::Canceled),
+                _ => None,
             };
+            let Some(rx) = rx else { break };
+            // an error means that the task opening the connection was dropped: look again
+            if let Ok(res) = rx.await {
+                return res;
+            }
         }
 
+        let mut guard = ConnectingGuard {
+            connections: &self.connections,
+            broker,
+            finished: false,
+        };
+        let res = self.open_connection(broker).await;
+        // `connect` updates the entry, without an await in between
+        guard.finished = true;
+        res
+    }
+
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn open_connection(
+        &self,
+        broker: &BrokerAddress,
+    ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
         let proxy_url = if broker.proxy {
             Some(broker.broker_url.clone())
         } else {
@@ -457,7 +497,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
                 // notified that reconnection is canceled instead of getting
                 // stuck
                 if let Some(ConnectionStatus::Connecting(mut v)) =
-                    self.connections.lock().await.remove(&broker)
+                    lock(&self.connections).remove(&broker)
                 {
                     for tx in v.drain(..) {
                         // we cannot clone ConnectionError so we tell other
@@ -525,7 +565,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             return Err(ConnectionError::Shutdown);
         }
 
-        let old = self.connections.lock().await.insert(
+        let old = lock(&self.connections).insert(
             broker,
             ConnectionStatus::Connected {
                 conn: c.clone(),
@@ -554,9 +594,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub(crate) async fn check_connections(&self) {
         trace!("cleaning invalid or unused connections");
-        self.connections
-            .lock()
-            .await
+        lock(&self.connections)
             .retain(|broker, ref mut connection| match connection {
                 ConnectionStatus::Connecting(_) => {
                     trace!("Retaining connection in `Connecting` state");
@@ -596,5 +634,86 @@ impl<Exe: Executor> ConnectionManager<Exe> {
                     should_retain
                 }
             });
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+mod dropped_connection_tests {
+    use std::future::{poll_fn, Future};
+
+    use futures::pin_mut;
+
+    use super::*;
+    use crate::{executor::TokioExecutor, test_utils::new_pulsar};
+
+    /// An address that no other test uses, so that it has no connection yet.
+    fn new_broker_address() -> BrokerAddress {
+        BrokerAddress {
+            url: Url::parse("pulsar://127.0.0.1:6650").unwrap(),
+            broker_url: format!("broker-{}", rand::random::<u64>()),
+            proxy: false,
+        }
+    }
+
+    /// Polls the future up to `polls` times, each on its own wakeup, then drops it. Returns
+    /// whether it finished.
+    async fn drop_after<F: Future>(fut: F, polls: usize) -> bool {
+        pin_mut!(fut);
+        let mut left = polls;
+        poll_fn(|cx| {
+            left -= 1;
+            match fut.as_mut().poll(cx) {
+                std::task::Poll::Ready(_) => std::task::Poll::Ready(true),
+                std::task::Poll::Pending if left == 0 => std::task::Poll::Ready(false),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    async fn get_connection(
+        manager: &ConnectionManager<TokioExecutor>,
+        broker: &BrokerAddress,
+    ) -> Arc<Connection<TokioExecutor>> {
+        tokio::time::timeout(Duration::from_secs(10), manager.get_connection(broker))
+            .await
+            .expect("still waiting for the dropped connection attempt")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_attempt_does_not_block_the_next_one() {
+        let manager = new_pulsar().await.manager;
+
+        // drop the attempt at every point where it waits
+        for polls in 1.. {
+            let broker = new_broker_address();
+            let finished = drop_after(manager.get_connection(&broker), polls).await;
+            assert!(get_connection(&manager, &broker).await.is_valid());
+            if finished {
+                assert!(polls > 1, "the attempt was never dropped");
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_task_takes_over_a_dropped_connection_attempt() {
+        let manager = new_pulsar().await.manager;
+        let broker = new_broker_address();
+
+        let mut attempt = Box::pin(manager.get_connection(&broker));
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        let waiting = get_connection(&manager, &broker);
+        pin_mut!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+        drop(attempt);
+        assert!(waiting.await.is_valid());
     }
 }
