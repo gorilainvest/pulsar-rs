@@ -55,11 +55,12 @@ impl<T: DeserializeMessage + 'static, Exe: Executor> Stream for Reader<T, Exe> {
                 Poll::Ready(Some(Ok(msg))) => {
                     let mut acker = this.consumer.acker();
                     let message_id = msg.message_id().clone();
+                    let generation = msg.generation;
                     this.state = Some(State::PollingAck(
                         msg,
                         Box::pin(async move {
                             acker
-                                .send(InternalEngineMessage::Ack(message_id, false))
+                                .send(InternalEngineMessage::Ack(message_id, generation, false))
                                 .await
                         }),
                     ));
