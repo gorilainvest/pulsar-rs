@@ -150,6 +150,10 @@ impl DeadLetterPause {
     /// each of the `attempts` that this entry had before.
     fn send_failed(&mut self, error: &Error, attempts: u32, now: Instant) -> Duration {
         let delay = dead_letter_backoff(attempts);
+        if is_message_too_large(error) {
+            // not sent, so this says nothing about the topic
+            return delay;
+        }
         if is_message_refused(error) {
             // the topic works: a pause would only stop the other dead letters
             *self = Self::default();
@@ -169,13 +173,23 @@ fn dead_letter_backoff(failures: u32) -> Duration {
         .min(MAX_DEAD_LETTER_PAUSE)
 }
 
-/// Whether the broker answered that it does not take this message, for example because it is
-/// larger than the limit of the topic.
+/// Whether only this message cannot go: the client did not send it, or the broker answered that it
+/// does not take it, for example because it is larger than the limit of the topic.
 fn is_message_refused(error: &Error) -> bool {
+    is_message_too_large(error)
+        || matches!(
+            error,
+            Error::Producer(ProducerError::Connection(
+                ConnectionError::UnexpectedResponse(_)
+            ))
+        )
+}
+
+fn is_message_too_large(error: &Error) -> bool {
     matches!(
         error,
         Error::Producer(ProducerError::Connection(
-            ConnectionError::UnexpectedResponse(_)
+            ConnectionError::MessageTooLarge { .. }
         ))
     )
 }
@@ -1180,7 +1194,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                             self.batch_acks.ack(&message_id, Some(generation), false);
                         }
                         Err(e) => {
-                            // the topic refused only this message: the others can still go
+                            // only this message cannot go: the others still can
                             let refused = is_message_refused(&e);
                             dead_letter_failure = Some((e, attempts, redelivery_count));
                             if !refused {
@@ -2012,6 +2026,27 @@ mod tests {
         for (attempts, expected) in [(0, 1), (1, 2), (2, 4), (8, 256), (9, 300), (u32::MAX, 300)] {
             let delay = pause.send_failed(&refused, attempts, now);
             assert_eq!(delay, Duration::from_secs(expected));
+            assert_eq!(pause.remaining(now), None);
+        }
+    }
+
+    #[test]
+    fn message_that_is_too_large_does_not_change_the_dead_letter_pause() {
+        let too_large = ConnectionError::MessageTooLarge {
+            size: 2,
+            max_message_size: 1,
+        };
+        let too_large = Error::Producer(ProducerError::Connection(too_large));
+        let disconnected = Error::Connection(ConnectionError::Disconnected);
+        let mut now = Instant::now();
+        let mut pause = DeadLetterPause::default();
+        for expected in [1, 2, 4] {
+            pause.send_failed(&disconnected, 0, now);
+            assert_eq!(pause.remaining(now), Some(Duration::from_secs(expected)));
+            now += Duration::from_secs(expected);
+
+            let delay = pause.send_failed(&too_large, 3, now);
+            assert_eq!(delay, Duration::from_secs(8));
             assert_eq!(pause.remaining(now), None);
         }
     }

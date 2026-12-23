@@ -415,6 +415,9 @@ impl<Exe: Executor> Producer<Exe> {
     /// # }
     /// ```
     ///
+    /// A message above the size limit of the broker is not sent, and fails with
+    /// [`crate::error::ConnectionError::MessageTooLarge`].
+    ///
     /// Usage:
     ///
     /// ```rust,no_run
@@ -2089,6 +2092,63 @@ pub(crate) mod tests {
                 Err(e) => panic!("failed to send {}: {}", i, e),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn message_above_the_limit_of_the_broker_is_refused() {
+        let is_too_large = |error: &Error| {
+            matches!(
+                error,
+                Error::Producer(ProducerError::Connection(
+                    ConnectionError::MessageTooLarge { .. }
+                ))
+            )
+        };
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("producer_too_large_{}", rand::random::<u32>());
+        let mut producer = pulsar.producer().with_topic(&topic).build().await.unwrap();
+
+        let payload = 6_000_000;
+        let refused = producer.send_non_blocking("x".repeat(payload)).await.err();
+        let Some(Error::Producer(ProducerError::Connection(ConnectionError::MessageTooLarge {
+            size,
+            max_message_size,
+        }))) = refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert!(size > payload, "the metadata counts too");
+
+        // the broker takes the largest message that the client lets through
+        let largest = max_message_size as usize - (size - payload);
+        let refused = producer.send_non_blocking("x".repeat(largest + 1)).await;
+        assert!(refused.is_err_and(|e| is_too_large(&e)));
+        let receipt = producer.send_non_blocking("x".repeat(largest)).await;
+        receipt.unwrap().await.unwrap();
+
+        // the limit counts for the whole batch
+        let mut producer = pulsar
+            .producer()
+            .with_topic(&topic)
+            .with_options(ProducerOptions {
+                batch_size: Some(2),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut receipts = Vec::new();
+        for payload in [1, payload, 1, 1] {
+            receipts.push(producer.send_non_blocking("x".repeat(payload)).await);
+        }
+        let mut refused = Vec::new();
+        for receipt in receipts {
+            refused.push(match receipt.unwrap().await {
+                Err(Error::Producer(ProducerError::Batch(e))) if is_too_large(&e) => true,
+                receipt => receipt.map(|_| false).unwrap(),
+            });
+        }
+        assert_eq!(refused, [true, true, false, false]);
     }
 
     #[tokio::test]
