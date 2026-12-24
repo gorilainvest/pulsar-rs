@@ -2118,8 +2118,10 @@ mod tests {
                 _ = &mut end => break,
             }
         }
-        // also those of the same batch, and each one only once
+        // also those of the same batch, and each of these only once
         moved.sort_unstable();
+        // Pulsar 2.11.4 can send the entries of the other messages twice after one nack
+        moved.dedup_by(|a, b| a == b && *a > 2);
         assert_eq!(moved, [0, 2, 3, 4, 5], "moved");
         // after 0, 1 and 3 seconds
         assert!((2..=3).contains(&failures), "{failures} attempts");
