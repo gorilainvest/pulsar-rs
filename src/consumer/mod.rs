@@ -1923,6 +1923,59 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
     }
 
+    /// The broker counts them against the permits, so a consumer that does not return them stops.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn messages_that_compaction_removed_give_their_permits_back() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("batch_compacted_permits_{}", rand::random::<u32>());
+        let mut producer = client
+            .producer()
+            .with_topic(&topic)
+            .with_options(crate::ProducerOptions {
+                batch_size: Some(10),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        // compaction leaves the last message of each batch, and the last one with the key "0"
+        for batch in 0..30 {
+            let mut receipts = Vec::new();
+            for index in 0..10 {
+                let msg = batch * 10 + index;
+                let key = if index == 9 { msg } else { 0 };
+                let message = producer::Message {
+                    payload: serde_json::to_vec(&test_data(&topic, msg)).unwrap(),
+                    partition_key: Some(key.to_string()),
+                    ..Default::default()
+                };
+                receipts.push(producer.send_non_blocking(message).await.unwrap());
+            }
+            try_join_all(receipts).await.unwrap();
+        }
+        crate::test_utils::compact_topic(&topic).await;
+
+        let mut consumer = batch_consumer(&client, &topic, SubType::Exclusive)
+            .with_batch_size(10)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_initial_position(InitialPosition::Earliest)
+                    .read_compacted(true),
+            )
+            .build()
+            .await
+            .unwrap();
+        let (numbers, _) = recv_exactly(&mut consumer, 31).await;
+        let mut left = Vec::from_iter((0..30).map(|batch| batch * 10 + 9));
+        left.insert(29, 298);
+        assert_eq!(numbers, left);
+    }
+
     /// The last message of the batch is one that the application does not get.
     #[tokio::test]
     #[cfg(any(
