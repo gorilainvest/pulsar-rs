@@ -25,7 +25,7 @@ use crate::{
         message::Message,
     },
     error::{ConnectionError, ConsumerError},
-    message::proto::{MessageIdData, Schema},
+    message::proto::{command_subscribe::SubType, MessageIdData, Schema},
     proto::CommandConsumerStatsResponse,
     retry_op::retry_subscribe_consumer,
     BrokerAddress, DeserializeMessage, Error, Executor, Payload, Pulsar,
@@ -169,7 +169,11 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
         self.engine_tx
-            .send(InternalEngineMessage::Ack(msg.message_id().clone(), false))
+            .send(InternalEngineMessage::Ack(
+                msg.message_id().clone(),
+                msg.generation,
+                false,
+            ))
             .await?;
         Ok(())
     }
@@ -177,7 +181,7 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn ack_with_id(&mut self, msg_id: MessageIdData) -> Result<(), ConsumerError> {
         self.engine_tx
-            .send(InternalEngineMessage::Ack(msg_id, false))
+            .send(InternalEngineMessage::Ack(msg_id, None, false))
             .await?;
         Ok(())
     }
@@ -189,10 +193,8 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn cumulative_ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
-        self.engine_tx
-            .send(InternalEngineMessage::Ack(msg.message_id().clone(), true))
-            .await?;
-        Ok(())
+        self.send_cumulative_ack(msg.message_id().clone(), msg.generation)
+            .await
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -200,8 +202,21 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         &mut self,
         msg_id: MessageIdData,
     ) -> Result<(), ConsumerError> {
+        self.send_cumulative_ack(msg_id, None).await
+    }
+
+    async fn send_cumulative_ack(
+        &mut self,
+        msg_id: MessageIdData,
+        generation: Option<u64>,
+    ) -> Result<(), ConsumerError> {
+        let sub_type = self.config.sub_type;
+        if matches!(sub_type, SubType::Shared | SubType::KeyShared) {
+            // the broker would ignore it
+            return Err(ConsumerError::CumulativeAckNotAllowed(sub_type));
+        }
         self.engine_tx
-            .send(InternalEngineMessage::Ack(msg_id, true))
+            .send(InternalEngineMessage::Ack(msg_id, generation, true))
             .await?;
         Ok(())
     }
@@ -321,7 +336,7 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
         match self.messages.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok((id, payload, redelivery_count)))) => {
+            Poll::Ready(Some(Ok((id, payload, redelivery_count, generation)))) => {
                 self.last_message_received = Some(Utc::now());
                 self.messages_received += 1;
                 if self.config.unacked_message_redelivery_delay.is_some() {
@@ -330,7 +345,9 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
                         .engine_tx
                         .unbounded_send(InternalEngineMessage::Received(id.clone()));
                 }
-                Poll::Ready(Some(Ok(self.create_message(id, payload, redelivery_count))))
+                let mut message = self.create_message(id, payload, redelivery_count);
+                message.generation = Some(generation);
+                Poll::Ready(Some(Ok(message)))
             }
             Poll::Ready(Some(Err(e))) => {
                 error!("we are using in the single-consumer and we got an error, {e}");

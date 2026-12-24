@@ -1,5 +1,6 @@
 //! Topic subscriptions
 
+mod batch_ack_tracker;
 mod batched_message_iterator;
 pub mod builder;
 pub mod config;
@@ -114,6 +115,10 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
     }
 
     /// acknowledges a single message
+    ///
+    /// The broker stores a batch as a whole, so it gets the ack for a batch once the application
+    /// acked all its messages. If the consumer stops before that, the whole batch comes again. A
+    /// message that is never acked keeps its batch in the backlog.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
         match &mut self.inner {
@@ -123,6 +128,9 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
     }
 
     /// acknowledges a single message with a given ID.
+    ///
+    /// See [`Self::ack`] for messages of a batch. An ID that has a `batch_index` but no
+    /// `batch_size` acknowledges the whole batch.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn ack_with_id(
         &mut self,
@@ -136,6 +144,10 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
     }
 
     /// acknowledges a message and all the preceding messages
+    ///
+    /// See [`Self::ack`] for messages of a batch. `Shared` (the default) and `KeyShared`
+    /// subscriptions have no cumulative acks: this returns
+    /// [`ConsumerError::CumulativeAckNotAllowed`], and the messages stay unacked.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn cumulative_ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
         match &mut self.inner {
@@ -145,6 +157,8 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
     }
 
     /// acknowledges a message and all the preceding messages with a given ID.
+    ///
+    /// See [`Self::cumulative_ack`], and [`Self::ack_with_id`] for the ID.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn cumulative_ack_with_id(
         &mut self,
@@ -271,6 +285,12 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
         }
     }
 
+    /// returns the ID of the last message of each topic
+    ///
+    /// It is not always equal to the ID of the received message, for example because the broker
+    /// sends no `batch_size`. A received message is the last one if it has the same `ledger_id` and
+    /// `entry_id`, and its `batch_index.unwrap_or(-1)` is at least the `batch_index` of this ID. If
+    /// the broker has no message, the `ledger_id` and the `entry_id` are `u64::MAX`.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn get_last_message_id(&mut self) -> Result<Vec<MessageIdData>, Error> {
         match &mut self.inner {
@@ -1462,6 +1482,392 @@ mod tests {
         );
     }
 
+    /// Sends the numbers as one batch.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn send_batch(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        numbers: std::ops::Range<u32>,
+    ) {
+        let mut producer = client
+            .producer()
+            .with_topic(topic)
+            .with_options(crate::ProducerOptions {
+                batch_size: Some(numbers.len() as u32),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut receipts = Vec::new();
+        for msg in numbers {
+            let message = test_data(topic, msg);
+            receipts.push(producer.send_non_blocking(&message).await.unwrap());
+        }
+        try_join_all(receipts).await.unwrap();
+    }
+
+    /// A consumer that gets nacked messages again at once.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn batch_consumer(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        sub_type: SubType,
+    ) -> ConsumerBuilder<TokioExecutor> {
+        client
+            .consumer()
+            .with_topic(topic)
+            .with_subscription("sub")
+            .with_subscription_type(sub_type)
+            .with_nack_redelivery_delay(Duration::ZERO)
+            .with_options(
+                ConsumerOptions::default().with_initial_position(InitialPosition::Earliest),
+            )
+    }
+
+    /// Receives `count` messages, makes sure that no more come, and returns them with their
+    /// numbers.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn recv_exactly(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+        count: usize,
+    ) -> (Vec<u32>, Vec<Message<TestData>>) {
+        let mut messages = Vec::new();
+        while messages.len() < count {
+            // a reconnection can take longer than the default
+            let msg = recv_within(consumer, RECOVERY_TIMEOUT).await;
+            messages.push(msg.unwrap_or_else(|e| panic!("message {}: {e}", messages.len())));
+        }
+        let more = recv_within(consumer, Duration::from_millis(700)).await;
+        let number = |msg: &Message<TestData>| msg.deserialize().unwrap().msg;
+        assert_eq!(more.ok().as_ref().map(number), None, "one more message");
+        (messages.iter().map(number).collect(), messages)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn ack_of_one_message_does_not_lose_the_rest_of_its_batch() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_ack", 3, Some(3)).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        let (_, messages) = recv_exactly(&mut consumer, 3).await;
+        consumer.ack(&messages[0]).await.unwrap();
+        consumer.close().await.unwrap();
+        drop(consumer);
+
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        let (numbers, messages) = recv_exactly(&mut consumer, 3).await;
+        assert_eq!(numbers, [0, 1, 2]);
+        for index in [2, 0, 1] {
+            // time for a wrong ack to arrive
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 1).await;
+            // both ways to ack count for the same batch
+            let id = messages[index].message_id().clone();
+            match index {
+                0 => consumer.ack_with_id(&topic, id).await.unwrap(),
+                _ => consumer.ack(&messages[index]).await.unwrap(),
+            }
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn nacked_message_of_a_batch_comes_back_alone() {
+        let client = crate::test_utils::new_pulsar().await;
+        for sub_type in [SubType::Shared, SubType::Exclusive] {
+            let topic = topic_with_messages(&client, "batch_nack", 3, Some(3)).await;
+            let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, sub_type)
+                .build()
+                .await
+                .unwrap();
+            let (_, messages) = recv_exactly(&mut consumer, 3).await;
+            consumer.ack(&messages[0]).await.unwrap();
+            consumer.ack(&messages[1]).await.unwrap();
+            // the last word on this message counts
+            consumer.nack(&messages[1]).await.unwrap();
+
+            let (numbers, messages) = recv_exactly(&mut consumer, 2).await;
+            assert_eq!(numbers, [1, 2]);
+            consumer.ack(&messages[1]).await.unwrap();
+            consumer.nack(&messages[0]).await.unwrap();
+
+            let (numbers, messages) = recv_exactly(&mut consumer, 1).await;
+            assert_eq!(numbers, [1]);
+            consumer.ack(&messages[0]).await.unwrap();
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn only_the_nacked_message_of_a_batch_goes_to_the_dead_letter_topic() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_dead_letter", 3, Some(3)).await;
+        let dead_letter_topic = format!("{topic}_dlq");
+        let mut dead_letters =
+            new_consumer(&client, &dead_letter_topic, SubType::Shared, 1000, None).await;
+        let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, SubType::Shared)
+            .with_dead_letter_policy(DeadLetterPolicy {
+                max_redeliver_count: 2,
+                dead_letter_topic,
+            })
+            .build()
+            .await
+            .unwrap();
+        let (_, messages) = recv_exactly(&mut consumer, 3).await;
+        consumer.ack(&messages[0]).await.unwrap();
+        consumer.ack(&messages[2]).await.unwrap();
+        consumer.nack(&messages[1]).await.unwrap();
+        let (_, messages) = recv_exactly(&mut consumer, 1).await;
+        consumer.nack(&messages[0]).await.unwrap();
+
+        assert_eq!(recv_exactly(&mut dead_letters, 1).await.0, [1]);
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn cumulative_ack_inside_a_batch_acks_only_what_comes_before() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_cumulative", 3, Some(3)).await;
+        // the next batch is the first entry of a new ledger, the one after it is not
+        crate::test_utils::unload_topic("public", "default", &topic).await;
+        send_batch(&client, &topic, 3..6).await;
+        send_batch(&client, &topic, 6..9).await;
+
+        for (acked, backlog, rest) in [(4, 2, 3..9), (7, 1, 6..9)] {
+            let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 1000, None).await;
+            let count = if acked == 4 { 9 } else { 6 };
+            let (numbers, messages) = recv_exactly(&mut consumer, count).await;
+            let index = numbers.iter().position(|number| *number == acked).unwrap();
+            consumer.cumulative_ack(&messages[index]).await.unwrap();
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), backlog).await;
+            consumer.close().await.unwrap();
+            drop(consumer);
+
+            let mut consumer = new_consumer(&client, &topic, SubType::Exclusive, 1000, None).await;
+            let (numbers, messages) = recv_exactly(&mut consumer, rest.len()).await;
+            assert_eq!(numbers, Vec::from_iter(rest));
+            if acked == 7 {
+                consumer.cumulative_ack(&messages[2]).await.unwrap();
+                wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+            }
+            consumer.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn cumulative_ack_on_a_shared_subscription_is_an_error() {
+        let client = crate::test_utils::new_pulsar().await;
+        for sub_type in [SubType::Shared, SubType::KeyShared] {
+            let topic = topic_with_messages(&client, "no_cumulative", 1, None).await;
+            let mut consumer = new_consumer(&client, &topic, sub_type, 1000, None).await;
+            let (_, messages) = recv_exactly(&mut consumer, 1).await;
+            let id = messages[0].message_id().clone();
+            for result in [
+                consumer.cumulative_ack(&messages[0]).await,
+                consumer.cumulative_ack_with_id(&topic, id).await,
+            ] {
+                match result {
+                    Err(ConsumerError::CumulativeAckNotAllowed(of)) => assert_eq!(of, sub_type),
+                    other => panic!("{sub_type:?}: {other:?}"),
+                }
+            }
+            // the consumer goes on
+            consumer.ack(&messages[0]).await.unwrap();
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn resend_delay_brings_back_only_the_unacked_messages_of_a_batch() {
+        let client = crate::test_utils::new_pulsar().await;
+        for (sub_type, cumulative) in [(SubType::Shared, false), (SubType::Exclusive, true)] {
+            let topic = topic_with_messages(&client, "batch_resend", 3, Some(3)).await;
+            let delay = Some(Duration::from_secs(1));
+            let mut consumer = new_consumer(&client, &topic, sub_type, 1000, delay).await;
+            for _ in 0..3 {
+                let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                    .await
+                    .unwrap();
+                match (msg.deserialize().unwrap().msg, cumulative) {
+                    (0, false) | (1, false) => consumer.ack(&msg).await.unwrap(),
+                    (1, true) => consumer.cumulative_ack(&msg).await.unwrap(),
+                    _ => {}
+                }
+            }
+
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, 2);
+            consumer.ack(&msg).await.unwrap();
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+            assert!(recv_within(&mut consumer, Duration::from_secs(2))
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_partly_acked_batch_comes_back_after_a_reconnection() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_reconnect", 3, Some(3)).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        let (_, messages) = recv_exactly(&mut consumer, 3).await;
+        consumer.ack(&messages[0]).await.unwrap();
+        crate::test_utils::unload_topic("public", "default", &topic).await;
+        // the broker still sends the whole batch again
+        consumer.ack(&messages[1]).await.unwrap();
+
+        let (numbers, messages) = recv_exactly(&mut consumer, 3).await;
+        assert_eq!(numbers, [0, 1, 2]);
+        for msg in &messages {
+            consumer.ack(msg).await.unwrap();
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reader_can_seek_back_into_a_batch_that_it_read_in_part() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_reader_seek", 5, Some(5)).await;
+        let mut reader = client
+            .reader()
+            .with_topic(&topic)
+            .with_subscription("sub")
+            .with_options(
+                ConsumerOptions::default().with_initial_position(InitialPosition::Earliest),
+            )
+            .into_reader::<TestData>()
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let msg = timeout(DEFAULT_RECV_TIMEOUT, reader.next()).await.unwrap();
+            ids.push(msg.unwrap().unwrap().message_id().clone());
+        }
+        reader.seek(Some(ids[0].clone()), None).await.unwrap();
+
+        let mut numbers = Vec::new();
+        while numbers.len() < 7 {
+            let msg = timeout(RECOVERY_TIMEOUT, reader.next()).await.unwrap();
+            numbers.push(msg.unwrap().unwrap().deserialize().unwrap().msg);
+        }
+        // the reader still held the last two
+        assert_eq!(numbers, [3, 4, 0, 1, 2, 3, 4]);
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_that_takes_over_gets_the_whole_batch() {
+        let client = crate::test_utils::new_pulsar().await;
+        // Pulsar 2.11 uses the priority of a consumer only on a partition
+        let partitioned = format!("batch_failover_{}", rand::random::<u32>());
+        crate::test_utils::create_partitioned_topic("public", "default", &partitioned, 1).await;
+        let topic = format!("{partitioned}-partition-0");
+        send_batch(&client, &topic, 0..3).await;
+        let failover = |priority_level| {
+            batch_consumer(&client, &topic, SubType::Failover).with_options(ConsumerOptions {
+                priority_level: Some(priority_level),
+                initial_position: InitialPosition::Earliest,
+                ..Default::default()
+            })
+        };
+        let mut second: Consumer<TestData, _> = failover(1).build().await.unwrap();
+        let (_, messages) = recv_exactly(&mut second, 3).await;
+        second.ack(&messages[0]).await.unwrap();
+
+        // the broker prefers this one, until it stops
+        let mut first: Consumer<TestData, _> = failover(0).build().await.unwrap();
+        assert_eq!(recv_exactly(&mut first, 3).await.0, [0, 1, 2]);
+        first.close().await.unwrap();
+
+        // in the meantime the position of the subscription can change, so all of it comes again
+        let (numbers, messages) = recv_exactly(&mut second, 3).await;
+        assert_eq!(numbers, [0, 1, 2]);
+        for msg in &messages {
+            second.ack(msg).await.unwrap();
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    /// All messages of a non-persistent topic have the same id.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn acks_on_a_non_persistent_topic_do_not_affect_the_next_batch() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!(
+            "non-persistent://public/default/batch_{}",
+            rand::random::<u32>()
+        );
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        send_batch(&client, &topic, 0..3).await;
+        let (_, messages) = recv_exactly(&mut consumer, 3).await;
+        consumer.ack(&messages[0]).await.unwrap();
+
+        send_batch(&client, &topic, 3..6).await;
+        assert_eq!(recv_exactly(&mut consumer, 3).await.0, [3, 4, 5]);
+    }
+
     /// Receives and acks a backlog of `count` messages until nothing more comes. Returns how many
     /// messages came more than once.
     #[cfg(any(
@@ -1699,7 +2105,7 @@ mod tests {
         let end = tokio::time::sleep(Duration::from_secs(4));
         futures::pin_mut!(end);
         let mut failures = 0;
-        let mut moved = std::collections::BTreeSet::new();
+        let mut moved = Vec::new();
         loop {
             tokio::select! {
                 received = consumer.next() => match received.unwrap() {
@@ -1707,13 +2113,16 @@ mod tests {
                     Err(_) => failures += 1,
                 },
                 msg = dead_letters.next() => {
-                    moved.insert(msg.unwrap().unwrap().deserialize().unwrap().msg);
+                    moved.push(msg.unwrap().unwrap().deserialize().unwrap().msg);
                 }
                 _ = &mut end => break,
             }
         }
-        // also those of the same batch
-        assert_eq!(moved, [0, 2, 3, 4, 5].into(), "moved");
+        // also those of the same batch, and each of these only once
+        moved.sort_unstable();
+        // Pulsar 2.11.4 can send the entries of the other messages twice after one nack
+        moved.dedup_by(|a, b| a == b && *a > 2);
+        assert_eq!(moved, [0, 2, 3, 4, 5], "moved");
         // after 0, 1 and 3 seconds
         assert!((2..=3).contains(&failures), "{failures} attempts");
     }

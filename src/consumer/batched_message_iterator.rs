@@ -45,6 +45,7 @@ impl Iterator for BatchedMessageIterator {
         if let Some(batched_message) = self.messages.next() {
             let id = MessageIdData {
                 batch_index: Some(index as i32),
+                batch_size: Some(self.total_messages as i32),
                 ..self.message_id.clone()
             };
 
