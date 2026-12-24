@@ -72,6 +72,10 @@ pub enum RequestKey {
 /// ids of the producers closed by the broker on a connection
 type ClosedProducers = Arc<std::sync::Mutex<BTreeSet<u64>>>;
 
+/// ids of the producers that a connection is creating, by the id of their latest request. The lock
+/// keeps the order of a creation and of a close for the same producer.
+type Creations = Arc<std::sync::Mutex<BTreeMap<u64, u64>>>;
+
 /// Authentication parameters
 #[derive(Clone)]
 pub struct Authentication {
@@ -111,6 +115,7 @@ pub(crate) struct Receiver<S: Stream<Item = Result<Message, ConnectionError>>> {
     ping: Option<oneshot::Sender<()>>,
     auth_challenge: mpsc::UnboundedSender<()>,
     closed_producers: ClosedProducers,
+    creations: Creations,
 }
 
 impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
@@ -123,6 +128,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
         shutdown: oneshot::Receiver<()>,
         auth_challenge: mpsc::UnboundedSender<()>,
         closed_producers: ClosedProducers,
+        creations: Creations,
     ) -> Receiver<S> {
         Receiver {
             inbound: Box::pin(inbound),
@@ -136,6 +142,29 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
             ping: None,
             auth_challenge,
             closed_producers,
+            creations,
+        }
+    }
+
+    /// Hands an answer to the request that waits for it. If the broker created a producer, but the
+    /// request was dropped, closes the producer: the broker ignored an earlier close if it had not
+    /// registered the producer yet, which is likely since Pulsar 4.2.
+    fn answer(&mut self, key: &RequestKey, resolver: oneshot::Sender<Message>, msg: Message) {
+        let result = resolver.send(msg);
+        let RequestKey::RequestId(request_id) = *key else {
+            return;
+        };
+        let mut creations = self.creations.lock().unwrap();
+        let Some(producer_id) = creations.remove(&request_id) else {
+            return;
+        };
+        if result.is_err_and(|msg| msg.command.producer_success.is_some()) {
+            // registered, so that the answer is not kept
+            let (resolver, _) = oneshot::channel();
+            self.pending_requests.insert(key.clone(), resolver);
+            let _ = self
+                .control_tx
+                .try_send(messages::close_producer(producer_id, request_id));
         }
     }
 }
@@ -158,9 +187,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
             match self.registrations.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Register::Request { key, resolver })) => {
                     match self.received_messages.remove(&key) {
-                        Some(msg) => {
-                            let _ = resolver.send(msg);
-                        }
+                        Some(msg) => self.answer(&key, resolver, msg),
                         None => match key {
                             // the broker already closed this producer, no receipt will come
                             RequestKey::ProducerSend { producer_id, .. }
@@ -224,8 +251,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                             | Some(key @ RequestKey::ProducerSend { .. }) => {
                                 trace!("received this message: {:?}", msg);
                                 if let Some(resolver) = self.pending_requests.remove(&key) {
-                                    // We don't care if the receiver has dropped their future
-                                    let _ = resolver.send(msg);
+                                    self.answer(&key, resolver, msg);
                                 } else {
                                     self.received_messages.insert(key, msg);
                                 }
@@ -382,6 +408,7 @@ pub struct ConnectionSender<Exe: Executor> {
     executor: Arc<Exe>,
     operation_timeout: Duration,
     closed_producers: ClosedProducers,
+    creations: Creations,
 }
 
 impl<Exe: Executor> ConnectionSender<Exe> {
@@ -397,6 +424,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         executor: Arc<Exe>,
         operation_timeout: Duration,
         closed_producers: ClosedProducers,
+        creations: Creations,
     ) -> ConnectionSender<Exe> {
         ConnectionSender {
             connection_id,
@@ -409,6 +437,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             executor,
             operation_timeout,
             closed_producers,
+            creations,
         }
     }
 
@@ -549,6 +578,12 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         let _ = self
             .registrations
             .unbounded_send(Register::Producer { producer_id });
+        {
+            let mut creations = self.creations.lock().unwrap();
+            // the answer to an earlier attempt must not close the producer of this one
+            creations.retain(|_, id| *id != producer_id);
+            creations.insert(request_id, producer_id);
+        }
         self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
             resp.command.producer_success
         })
@@ -578,6 +613,40 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             resp.command.get_topics_of_namespace_response
         })
         .await
+    }
+
+    /// Closes a producer without waiting for the answer of the broker.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub(crate) fn abandon_producer(&self, producer_id: u64) {
+        let request_id = self.request_id.get();
+        self.abandon(
+            request_id,
+            messages::close_producer(producer_id, request_id),
+        );
+    }
+
+    /// Closes a consumer without waiting for the answer of the broker.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    pub(crate) fn abandon_consumer(&self, consumer_id: u64) {
+        let _ = self
+            .registrations
+            .unbounded_send(Register::RemoveConsumer { consumer_id });
+        let request_id = self.request_id.get();
+        self.abandon(
+            request_id,
+            messages::close_consumer(consumer_id, request_id),
+        );
+    }
+
+    fn abandon(&self, request_id: u64, close: Message) {
+        // registered, so that the receiver does not keep the answer
+        let (resolver, _) = oneshot::channel();
+        let key = RequestKey::RequestId(request_id);
+        // if one of these fails, the connection is closed, and the producer or consumer with it
+        let _ = self
+            .registrations
+            .unbounded_send(Register::Request { key, resolver });
+        let _ = self.control_tx.try_send(close);
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -1409,6 +1478,7 @@ impl<Exe: Executor> Connection<Exe> {
             Arc::new(std::sync::Mutex::new(Some(receiver_shutdown_tx)));
         let (auth_challenge_tx, mut auth_challenge_rx) = mpsc::unbounded();
         let closed_producers = ClosedProducers::default();
+        let creations = Creations::default();
 
         if executor
             .spawn(Box::pin(
@@ -1420,6 +1490,7 @@ impl<Exe: Executor> Connection<Exe> {
                     receiver_shutdown_rx,
                     auth_challenge_tx,
                     closed_producers.clone(),
+                    creations.clone(),
                 )
                 .map(|_| ()),
             ))
@@ -1493,6 +1564,7 @@ impl<Exe: Executor> Connection<Exe> {
             executor.clone(),
             operation_timeout,
             closed_producers,
+            creations,
         );
 
         Ok(sender)
@@ -2020,7 +2092,7 @@ mod tests {
         channel::{mpsc, oneshot},
         lock::Mutex,
         stream::StreamExt,
-        SinkExt,
+        FutureExt, SinkExt,
     };
     use tokio::{net::TcpListener, sync::RwLock};
     use uuid::Uuid;
@@ -2072,6 +2144,7 @@ mod tests {
             receiver_shutdown_rx,
             auth_challenge_tx,
             Default::default(),
+            Default::default(),
         )));
 
         if error.is_set() {
@@ -2109,6 +2182,7 @@ mod tests {
             registrations_rx,
             receiver_shutdown_rx,
             auth_challenge_tx,
+            Default::default(),
             Default::default(),
         )));
 
@@ -2148,6 +2222,7 @@ mod tests {
             receiver_shutdown_rx,
             auth_challenge_tx,
             closed_producers.clone(),
+            Default::default(),
         )));
 
         let send = |producer_id, sequence_id| {
@@ -2187,6 +2262,84 @@ mod tests {
         assert!(tokio::time::timeout(wait, send(1, 2)).await.is_err());
         assert!(!closed_producers.lock().unwrap().contains(&1));
         assert!(!error.is_set());
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn producer_that_nobody_waits_for_is_closed() {
+        let (message_tx, message_rx) = mpsc::unbounded();
+        let (data_tx, _data_rx) = async_channel::unbounded();
+        let (control_tx, control_rx) = async_channel::unbounded();
+        let (registrations_tx, registrations_rx) = mpsc::unbounded();
+        let (receiver_shutdown_tx, receiver_shutdown_rx) = oneshot::channel();
+        let (auth_challenge_tx, _auth_challenge_rx) = mpsc::unbounded();
+        let creations = super::Creations::default();
+        tokio::spawn(Box::pin(Receiver::new(
+            message_rx,
+            control_tx.clone(),
+            SharedError::new(),
+            registrations_rx,
+            receiver_shutdown_rx,
+            auth_challenge_tx,
+            Default::default(),
+            creations.clone(),
+        )));
+        let sender = super::ConnectionSender::new(
+            Uuid::new_v4(),
+            data_tx,
+            control_tx,
+            registrations_tx,
+            Arc::new(std::sync::Mutex::new(Some(receiver_shutdown_tx))),
+            super::SerialId::new(),
+            SharedError::new(),
+            Arc::new(TokioExecutor),
+            Duration::from_secs(5),
+            Default::default(),
+            creations.clone(),
+        );
+        // the ids of the requests are 0, 1, 2 and 3
+        let create = |id| sender.create_producer("topic".into(), id, None, Default::default());
+        let answer = |request_id| {
+            let command = BaseCommand {
+                r#type: crate::proto::base_command::Type::ProducerSuccess as i32,
+                producer_success: Some(crate::proto::CommandProducerSuccess {
+                    request_id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let payload = None;
+            message_tx
+                .unbounded_send(Ok(Message { command, payload }))
+                .unwrap();
+        };
+
+        assert!(create(10).now_or_never().is_none());
+        answer(0);
+
+        // tried again: the answer to the first attempt must not close the producer of the second
+        assert!(create(20).now_or_never().is_none());
+        let mut retried = Box::pin(create(20));
+        assert!(futures::poll!(&mut retried).is_pending());
+        answer(1);
+        answer(2);
+        retried.await.unwrap();
+
+        // the receiver can read an answer before the registration of its request
+        answer(3);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(create(30).now_or_never().is_none());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let sent = std::iter::from_fn(|| control_rx.try_recv().ok());
+        let closed = sent.filter_map(|message| message.command.close_producer);
+        let closed: Vec<_> = closed.map(|close| close.producer_id).collect();
+        assert_eq!(closed, [10, 30]);
+        assert!(creations.lock().unwrap().is_empty());
     }
 
     struct TestAuthentication {

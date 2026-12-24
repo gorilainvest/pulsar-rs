@@ -44,6 +44,37 @@ pub(crate) async fn create_partitioned_topic(
     assert!(response.status().is_success());
 }
 
+/// Drops what `create` returns at each of its steps, from the first one until it finishes. Many at
+/// once, so that the broker gets a creation and its close together.
+#[cfg(test)]
+pub(crate) async fn drop_at_each_step<F: std::future::Future>(create: impl Fn() -> F) {
+    use std::task::Poll;
+
+    use futures::{future::poll_fn, stream::FuturesUnordered, StreamExt};
+
+    for last_step in 0.. {
+        // each one is polled only when it can go on
+        let creations: FuturesUnordered<_> = (0..30)
+            .map(|_| {
+                let mut creation = Box::pin(create());
+                let mut step = 0;
+                poll_fn(move |cx| {
+                    let finished = creation.as_mut().poll(cx).is_ready();
+                    if finished || step == last_step {
+                        return Poll::Ready(finished);
+                    }
+                    step += 1;
+                    Poll::Pending
+                })
+            })
+            .collect();
+        let finished: Vec<bool> = creations.collect().await;
+        if !finished.contains(&false) {
+            return;
+        }
+    }
+}
+
 /// Unloads a topic, which makes the broker close its producers and consumers.
 #[cfg(test)]
 pub(crate) async fn unload_topic(tenant: &str, namespace: &str, topic_name: &str) {

@@ -1838,7 +1838,7 @@ pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use futures::executor::block_on;
     use log::LevelFilter;
 
@@ -2092,6 +2092,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_creation_does_not_leave_a_producer_on_the_broker() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("producer_dropped_creation_{}", rand::random::<u32>());
+        let _kept = pulsar.producer().with_topic(&topic).build().await.unwrap();
+
+        test_utils::drop_at_each_step(|| async {
+            pulsar.producer().with_topic(&topic).build().await.unwrap();
+        })
+        .await;
+
+        let url = format!("http://127.0.0.1:8080/admin/v2/persistent/public/default/{topic}/stats");
+        let mut producers = 0;
+        for _ in 0..50 {
+            let body = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+            let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            producers = stats["publishers"].as_array().unwrap().len();
+            if producers == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{producers} producers after the dropped creations, expected 1");
+    }
+
+    #[tokio::test]
     async fn producer_resends_pending_messages_after_topic_unload() {
         use crate::{consumer::Consumer, OperationRetryOptions};
 
@@ -2237,29 +2262,33 @@ mod tests {
         .expect("the send after the exclusive producer closed timed out");
     }
 
-    /// Which request the broker refuses with `ServiceNotReady` once it closed the producer.
+    /// Which request the broker refuses once it closed the producer.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Refused {
+    pub(crate) enum Refused {
         Lookup,
         CreateProducer,
+        AnswerCreation,
     }
 
     /// A broker that closes the producer on its first send, then refuses every lookup or every
-    /// producer creation with `ServiceNotReady`. Counts the refusals and the open connections.
-    struct NotReadyAfterClose {
+    /// producer creation with `ServiceNotReady`, or never finishes the creation of a producer or a
+    /// consumer. Counts the refusals, the open connections and the closes that it gets.
+    pub(crate) struct NotReadyAfterClose {
         refuses: Refused,
-        closed: std::sync::atomic::AtomicBool,
+        pub(crate) closed: std::sync::atomic::AtomicBool,
         refusals: std::sync::atomic::AtomicUsize,
         connections: std::sync::atomic::AtomicUsize,
+        closes: std::sync::atomic::AtomicUsize,
     }
 
     impl NotReadyAfterClose {
-        fn new(refuses: Refused) -> Arc<Self> {
+        pub(crate) fn new(refuses: Refused) -> Arc<Self> {
             Arc::new(NotReadyAfterClose {
                 refuses,
                 closed: Default::default(),
                 refusals: Default::default(),
                 connections: Default::default(),
+                closes: Default::default(),
             })
         }
 
@@ -2274,7 +2303,7 @@ mod tests {
             refuse
         }
 
-        async fn serve(self: Arc<Self>, stream: tokio::net::TcpStream, url: String) {
+        pub(crate) async fn serve(self: Arc<Self>, stream: tokio::net::TcpStream, url: String) {
             use std::sync::atomic::Ordering::SeqCst;
 
             use futures::{SinkExt, StreamExt};
@@ -2290,6 +2319,7 @@ mod tests {
                 payload: None,
             };
             self.connections.fetch_add(1, SeqCst);
+            let mut creating = false;
             let mut framed = tokio_util::codec::Framed::new(stream, Codec);
             while let Some(Ok(request)) = framed.next().await {
                 let reply = match request.command {
@@ -2345,6 +2375,27 @@ mod tests {
                         })
                     }
                     BaseCommand {
+                        producer: Some(CommandProducer { request_id, .. }),
+                        ..
+                    }
+                    | BaseCommand {
+                        subscribe: Some(CommandSubscribe { request_id, .. }),
+                        ..
+                    } if self.refuse(Refused::AnswerCreation) => {
+                        if !std::mem::replace(&mut creating, true) {
+                            continue;
+                        }
+                        reply(BaseCommand {
+                            r#type: Type::Error as i32,
+                            error: Some(CommandError {
+                                request_id,
+                                error: ServerError::ServiceNotReady as i32,
+                                message: "already present on the connection".to_owned(),
+                            }),
+                            ..Default::default()
+                        })
+                    }
+                    BaseCommand {
                         producer: Some(r), ..
                     } if self.refuse(Refused::CreateProducer) => reply(BaseCommand {
                         r#type: Type::Error as i32,
@@ -2372,16 +2423,24 @@ mod tests {
                         messages::close_producer(r.producer_id, u64::MAX)
                     }
                     BaseCommand {
-                        close_producer: Some(r),
+                        close_producer: Some(CommandCloseProducer { request_id, .. }),
                         ..
-                    } => reply(BaseCommand {
-                        r#type: Type::Success as i32,
-                        success: Some(CommandSuccess {
-                            request_id: r.request_id,
+                    }
+                    | BaseCommand {
+                        close_consumer: Some(CommandCloseConsumer { request_id, .. }),
+                        ..
+                    } => {
+                        self.closes.fetch_add(1, SeqCst);
+                        creating = false;
+                        reply(BaseCommand {
+                            r#type: Type::Success as i32,
+                            success: Some(CommandSuccess {
+                                request_id,
+                                ..Default::default()
+                            }),
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
+                        })
+                    }
                     BaseCommand { ping: Some(_), .. } => messages::pong(),
                     _ => continue,
                 };
@@ -2391,6 +2450,85 @@ mod tests {
             }
             self.connections.fetch_sub(1, SeqCst);
         }
+    }
+
+    /// The broker may still create the producer or the consumer after the client stopped waiting.
+    #[tokio::test]
+    async fn creation_without_an_answer_is_closed() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        // each creation is tried twice. After a timeout, the second attempt uses a new connection,
+        // unless something else on the connection took its error. Each connection gets one close.
+        let case = |is_consumer, same_connection| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("pulsar://{}", listener.local_addr().unwrap());
+            let broker = NotReadyAfterClose::new(Refused::AnswerCreation);
+            broker.closed.store(true, SeqCst);
+            let (accepting, accepted_url) = (broker.clone(), url.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(accepting.clone().serve(stream, accepted_url.clone()));
+                }
+            });
+
+            let pulsar: Pulsar<_> = Pulsar::builder(url, TokioExecutor)
+                .with_operation_retry_options(crate::OperationRetryOptions {
+                    operation_timeout: Duration::from_millis(500),
+                    retry_delay: Duration::from_millis(200),
+                    max_retries: Some(1),
+                })
+                .build()
+                .await
+                .unwrap();
+            let connection = pulsar.manager.get_base_connection().await.unwrap();
+            let take_errors = async {
+                loop {
+                    if same_connection {
+                        connection.error();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let topic = "persistent://public/default/no-answer";
+            let create = async {
+                if is_consumer {
+                    let consumer = pulsar.consumer().with_topic(topic).with_subscription("sub");
+                    consumer.build::<Vec<u8>>().await.err()
+                } else {
+                    pulsar.producer().with_topic(topic).build().await.err()
+                }
+            };
+            let error = tokio::select! {
+                biased;
+                _ = take_errors => unreachable!(),
+                error = create => error,
+            };
+            assert!(error.is_some());
+
+            let case = format!("consumer: {is_consumer}, same connection: {same_connection}");
+            let closes = if same_connection { 1 } else { 2 };
+            for _ in 0..50 {
+                if broker.closes.load(SeqCst) == closes {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // there must not be more
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                broker.connections.load(SeqCst),
+                closes,
+                "connections, {case}"
+            );
+            assert_eq!(broker.refusals.load(SeqCst), 2, "creations, {case}");
+            assert_eq!(broker.closes.load(SeqCst), closes, "closes, {case}");
+        };
+        tokio::join!(
+            case(false, false),
+            case(false, true),
+            case(true, false),
+            case(true, true),
+        );
     }
 
     #[tokio::test]

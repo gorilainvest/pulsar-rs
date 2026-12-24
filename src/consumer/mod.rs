@@ -1829,6 +1829,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dropped_creation_does_not_leave_a_consumer_on_the_broker() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("consumer_dropped_creation_{}", rand::random::<u32>());
+        let consumer = || {
+            client
+                .consumer()
+                .with_topic(&topic)
+                .with_subscription("sub")
+                .build::<TestData>()
+        };
+        let _kept = consumer().await.unwrap();
+
+        crate::test_utils::drop_at_each_step(|| async {
+            consumer().await.unwrap();
+        })
+        .await;
+
+        let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+        wait_for_stat(&topic, consumers, 1).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn dead_letter_topic_that_refuses_producers_does_not_stop_the_consumer() {
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Debug);
+        let client_with = |max_retries, operation_timeout| {
+            Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
+                .with_operation_retry_options(crate::OperationRetryOptions {
+                    operation_timeout,
+                    retry_delay: Duration::from_millis(500),
+                    max_retries,
+                })
+                .build()
+        };
+        let topic = format!("dead_letter_refused_{}", rand::random::<u32>());
+        let dead_letter_topic = format!("{topic}_dlq");
+
+        // the only producer that the dead letter topic accepts, once the broker applies the limit
+        let once = client_with(Some(0), Duration::from_secs(30)).await.unwrap();
+        let mut dead_letters: Consumer<TestData, _> = once
+            .consumer()
+            .with_topic(&dead_letter_topic)
+            .with_subscription("dead_letters")
+            .build()
+            .await
+            .unwrap();
+        let only_producer = once
+            .producer()
+            .with_topic(&dead_letter_topic)
+            .build()
+            .await
+            .unwrap();
+        let limit = format!(
+            "http://127.0.0.1:8080/admin/v2/persistent/public/default/{dead_letter_topic}/maxProducers"
+        );
+        let admin = reqwest::Client::new();
+        let mut attempts = 0;
+        while once
+            .producer()
+            .with_topic(&dead_letter_topic)
+            .build()
+            .await
+            .is_ok()
+        {
+            attempts += 1;
+            assert!(attempts < 60, "the broker does not apply the limit");
+            let _ = admin.post(&limit).json(&1).send().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        // without a limit of retries, as by default
+        let client = client_with(None, Duration::from_secs(2)).await.unwrap();
+        let mut consumer = nack_batch_to_dead_letters(
+            &client,
+            &topic,
+            &[test_data(&topic, 0)],
+            Duration::from_millis(500),
+        )
+        .await;
+        let error = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        assert!(
+            error
+                .as_ref()
+                .is_err_and(|e| e.starts_with("consumer error")),
+            "{:?}",
+            error.err()
+        );
+
+        // the consumer and the client still work
+        client
+            .send(&topic, &test_data(&topic, 1))
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        loop {
+            match recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await {
+                Ok(msg) => {
+                    assert_eq!(msg.deserialize().unwrap().msg, 1);
+                    consumer.ack(&msg).await.unwrap();
+                    break;
+                }
+                // the next attempts
+                Err(e) => assert!(e.starts_with("consumer error"), "{e}"),
+            }
+        }
+
+        // the message is still in the topic, and moves once the dead letter topic accepts it
+        drop(only_producer);
+        let msg = recv_within(&mut dead_letters, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(msg.deserialize().unwrap().msg, 0);
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
