@@ -1856,6 +1856,150 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
+    async fn failed_dead_letter_does_not_stop_a_topic_of_a_multi_topic_consumer() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("multi_topic_dead_letter_{}", rand::random::<u32>());
+        let other_topic = format!("{topic}_other");
+        let dead_letter_topic = format!("{topic}_dlq");
+        let large = test_data(&"x".repeat(5000), 0);
+        refuse_large_messages(&client, &dead_letter_topic, &large).await;
+        let send = |topic: String, msg: TestData| {
+            let client = client.clone();
+            async move { client.send(topic, &msg).await.unwrap().await.unwrap() }
+        };
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topics([&topic, &other_topic])
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Shared)
+            .with_dead_letter_policy(DeadLetterPolicy {
+                max_redeliver_count: 1,
+                dead_letter_topic,
+            })
+            .with_nack_redelivery_delay(Duration::ZERO)
+            .build()
+            .await
+            .unwrap();
+
+        send(topic.clone(), test_data(&topic, 1)).await;
+        let received_before = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        send(topic.clone(), large).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        consumer.nack(&msg).await.unwrap();
+
+        // the dead letter fails after 0, 1 and 3 seconds
+        for i in 2..22 {
+            let topic = if i % 2 == 0 { &topic } else { &other_topic };
+            send(topic.clone(), test_data(topic, i)).await;
+            let sent_at = Instant::now();
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, i);
+            // the end of the timeout also polls the consumer: a missed wake shows only as a delay
+            let delay = sent_at.elapsed();
+            assert!(delay < DEFAULT_RECV_TIMEOUT / 2, "received after {delay:?}");
+            consumer.ack(&msg).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        consumer.ack(&received_before).await.unwrap();
+        // only the refused message is left
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 1).await;
+    }
+
+    /// An error leaves the consumer of a topic in place, so only the end of its stream tells that it
+    /// stopped for good.
+    #[tokio::test]
+    #[cfg(feature = "admin-api")]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn stopped_topic_of_a_multi_topic_consumer_comes_back() {
+        let admin = "http://127.0.0.1:8080/admin/v2";
+        let namespace = format!("public/no_autocreate_{}", rand::random::<u32>());
+        let topic = format!("persistent://{namespace}/stopped");
+        let other_topic = format!("persistent://{namespace}/other");
+        let http = reqwest::Client::new();
+        let ok = |res: Result<reqwest::Response, reqwest::Error>| {
+            let res = res.unwrap();
+            assert!(res.status().is_success(), "admin call failed: {res:?}");
+        };
+        let stopped_url = format!("{admin}/persistent/{namespace}/stopped");
+        ok(http
+            .put(format!("{admin}/namespaces/{namespace}"))
+            .send()
+            .await);
+        ok(http
+            .post(format!("{admin}/namespaces/{namespace}/autoTopicCreation"))
+            .json(&serde_json::json!({"allowAutoTopicCreation": false}))
+            .send()
+            .await);
+        ok(http.put(&stopped_url).send().await);
+        ok(http
+            .put(format!("{admin}/persistent/{namespace}/other"))
+            .send()
+            .await);
+
+        let client = crate::test_utils::new_pulsar().await;
+        let send = |topic: &str, msg: u32| {
+            let (client, topic) = (client.clone(), topic.to_string());
+            async move {
+                let message = test_data(&topic, msg);
+                client.send(topic, &message).await.unwrap().await.unwrap()
+            }
+        };
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topics([&topic, &other_topic])
+            .with_subscription("sub")
+            .with_options(
+                ConsumerOptions::default().with_initial_position(InitialPosition::Earliest),
+            )
+            .with_topic_refresh(Duration::from_secs(1))
+            .build()
+            .await
+            .unwrap();
+
+        // the consumer of the topic cannot reconnect, and stops
+        ok(http
+            .delete(format!("{stopped_url}?force=true"))
+            .send()
+            .await);
+        let deleted_at = Instant::now();
+        while consumer
+            .ack_with_id(&topic, MessageIdData::default())
+            .await
+            .is_ok()
+        {
+            assert!(deleted_at.elapsed() < RECOVERY_TIMEOUT, "still connected");
+            let _ = recv_within(&mut consumer, Duration::from_millis(100)).await;
+        }
+        send(&other_topic, 1).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(msg.deserialize().unwrap().msg, 1);
+
+        ok(http.put(&stopped_url).send().await);
+        send(&topic, 2).await;
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .expect("the topic is not read again");
+        assert_eq!(msg.deserialize().unwrap().msg, 2);
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
     async fn dead_letter_topic_that_refuses_producers_does_not_stop_the_consumer() {
         let _result = log::set_logger(&TEST_LOGGER);
         log::set_max_level(LevelFilter::Debug);
