@@ -1576,7 +1576,7 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    /// Sends `messages` as one batch and nacks them, so that they are due for `<topic>_dlq`.
+    /// Sends `messages` as one batch and nacks it, so that they are due for `<topic>_dlq`.
     async fn nack_batch_to_dead_letters(
         client: &Pulsar<TokioExecutor>,
         topic: &str,
@@ -1609,12 +1609,13 @@ mod tests {
         for message in messages {
             let _receipt = producer.send_non_blocking(message).await.unwrap();
         }
+        let mut received = Vec::new();
         for _ in messages {
-            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
-                .await
-                .unwrap();
-            consumer.nack(&msg).await.unwrap();
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            received.push(msg.unwrap());
         }
+        // one nack brings the whole batch back, and without a delay each other one can do it again
+        consumer.nack(&received[0]).await.unwrap();
         consumer
     }
 
