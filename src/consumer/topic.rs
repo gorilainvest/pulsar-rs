@@ -25,7 +25,7 @@ use crate::{
         message::Message,
     },
     error::{ConnectionError, ConsumerError},
-    message::proto::{MessageIdData, Schema},
+    message::proto::{command_subscribe::SubType, MessageIdData, Schema},
     proto::CommandConsumerStatsResponse,
     retry_op::retry_subscribe_consumer,
     BrokerAddress, DeserializeMessage, Error, Executor, Payload, Pulsar,
@@ -193,14 +193,8 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn cumulative_ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
-        self.engine_tx
-            .send(InternalEngineMessage::Ack(
-                msg.message_id().clone(),
-                msg.generation,
-                true,
-            ))
-            .await?;
-        Ok(())
+        self.send_cumulative_ack(msg.message_id().clone(), msg.generation)
+            .await
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -208,8 +202,21 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
         &mut self,
         msg_id: MessageIdData,
     ) -> Result<(), ConsumerError> {
+        self.send_cumulative_ack(msg_id, None).await
+    }
+
+    async fn send_cumulative_ack(
+        &mut self,
+        msg_id: MessageIdData,
+        generation: Option<u64>,
+    ) -> Result<(), ConsumerError> {
+        let sub_type = self.config.sub_type;
+        if matches!(sub_type, SubType::Shared | SubType::KeyShared) {
+            // the broker would ignore it
+            return Err(ConsumerError::CumulativeAckNotAllowed(sub_type));
+        }
         self.engine_tx
-            .send(InternalEngineMessage::Ack(msg_id, None, true))
+            .send(InternalEngineMessage::Ack(msg_id, generation, true))
             .await?;
         Ok(())
     }

@@ -7,7 +7,10 @@ use std::{
     },
 };
 
-use crate::{message::proto::ServerError, producer::SendFuture};
+use crate::{
+    message::proto::{command_subscribe::SubType, ServerError},
+    producer::SendFuture,
+};
 
 #[derive(Debug)]
 pub enum Error {
@@ -251,6 +254,8 @@ pub enum ConsumerError {
     ChannelFull,
     Closed,
     BuildError,
+    /// `Shared` and `KeyShared` subscriptions have no cumulative acks
+    CumulativeAckNotAllowed(SubType),
 }
 
 impl From<ConnectionError> for ConsumerError {
@@ -294,6 +299,9 @@ impl fmt::Display for ConsumerError {
                 "cannot send message to the consumer engine: the channel is closed"
             ),
             ConsumerError::BuildError => write!(f, "Error while building the consumer."),
+            ConsumerError::CumulativeAckNotAllowed(sub_type) => {
+                write!(f, "a {sub_type:?} subscription has no cumulative acks")
+            }
         }
     }
 }

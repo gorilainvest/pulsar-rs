@@ -145,8 +145,9 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
 
     /// acknowledges a message and all the preceding messages
     ///
-    /// See [`Self::ack`] for messages of a batch. `Shared` and `KeyShared` subscriptions have no
-    /// cumulative acks: the consumer logs an error, and the messages stay unacked.
+    /// See [`Self::ack`] for messages of a batch. `Shared` (the default) and `KeyShared`
+    /// subscriptions have no cumulative acks: this returns
+    /// [`ConsumerError::CumulativeAckNotAllowed`], and the messages stay unacked.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn cumulative_ack(&mut self, msg: &Message<T>) -> Result<(), ConsumerError> {
         match &mut self.inner {
@@ -284,6 +285,12 @@ impl<T: DeserializeMessage, Exe: Executor> Consumer<T, Exe> {
         }
     }
 
+    /// returns the ID of the last message of each topic
+    ///
+    /// It is not always equal to the ID of the received message, for example because the broker
+    /// sends no `batch_size`. A received message is the last one if it has the same `ledger_id` and
+    /// `entry_id`, and its `batch_index.unwrap_or(-1)` is at least the `batch_index` of this ID. If
+    /// the broker has no message, the `ledger_id` and the `entry_id` are `u64::MAX`.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn get_last_message_id(&mut self) -> Result<Vec<MessageIdData>, Error> {
         match &mut self.inner {
@@ -1676,6 +1683,34 @@ mod tests {
                 wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
             }
             consumer.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn cumulative_ack_on_a_shared_subscription_is_an_error() {
+        let client = crate::test_utils::new_pulsar().await;
+        for sub_type in [SubType::Shared, SubType::KeyShared] {
+            let topic = topic_with_messages(&client, "no_cumulative", 1, None).await;
+            let mut consumer = new_consumer(&client, &topic, sub_type, 1000, None).await;
+            let (_, messages) = recv_exactly(&mut consumer, 1).await;
+            let id = messages[0].message_id().clone();
+            for result in [
+                consumer.cumulative_ack(&messages[0]).await,
+                consumer.cumulative_ack_with_id(&topic, id).await,
+            ] {
+                match result {
+                    Err(ConsumerError::CumulativeAckNotAllowed(of)) => assert_eq!(of, sub_type),
+                    other => panic!("{sub_type:?}: {other:?}"),
+                }
+            }
+            // the consumer goes on
+            consumer.ack(&messages[0]).await.unwrap();
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
         }
     }
 

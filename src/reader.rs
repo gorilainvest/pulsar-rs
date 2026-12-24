@@ -175,6 +175,10 @@ impl<T: DeserializeMessage, Exe: Executor> Reader<T, Exe> {
         self.consumer.last_message_received()
     }
 
+    /// returns the ID of the last message
+    ///
+    /// See [`Consumer::get_last_message_id`](crate::Consumer::get_last_message_id) before you
+    /// compare it with the ID of a received message.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn get_last_message_id(&mut self) -> Result<MessageIdData, Error> {
         self.consumer.get_last_message_id().await
