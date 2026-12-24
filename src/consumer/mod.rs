@@ -438,7 +438,7 @@ mod tests {
     use std::{
         collections::{HashMap, HashSet},
         iter,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Instant, SystemTime, UNIX_EPOCH},
     };
 
     use futures::{
@@ -1538,6 +1538,184 @@ mod tests {
 
         let duplicates = duplicates_in_backlog(&mut consumer, &topic, 300).await;
         assert!(duplicates <= 12, "{duplicates} duplicates");
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    /// Makes the dead letter topic refuse `large`, and returns the URL of the limit.
+    async fn refuse_large_messages(
+        client: &Pulsar<TokioExecutor>,
+        dead_letter_topic: &str,
+        large: &TestData,
+    ) -> String {
+        let limit = format!(
+            "http://127.0.0.1:8080/admin/v2/persistent/public/default/{dead_letter_topic}/maxMessageSize"
+        );
+        let admin = reqwest::Client::new();
+        let mut attempts = 0;
+        while client
+            .send(dead_letter_topic, large)
+            .await
+            .unwrap()
+            .await
+            .is_ok()
+        {
+            attempts += 1;
+            assert!(attempts < 60, "the broker does not apply the limit");
+            let _ = admin.post(&limit).json(&1000).send().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        limit
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    /// Sends `messages` as one batch and nacks it, so that they are due for `<topic>_dlq`.
+    async fn nack_batch_to_dead_letters(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        messages: &[TestData],
+        nack_delay: Duration,
+    ) -> Consumer<TestData, TokioExecutor> {
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(topic)
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Shared)
+            .with_dead_letter_policy(DeadLetterPolicy {
+                max_redeliver_count: 1,
+                dead_letter_topic: format!("{topic}_dlq"),
+            })
+            .with_nack_redelivery_delay(nack_delay)
+            .build()
+            .await
+            .unwrap();
+        let mut producer = client
+            .producer()
+            .with_topic(topic)
+            .with_options(crate::ProducerOptions {
+                batch_size: Some(messages.len() as u32),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        for message in messages {
+            let _receipt = producer.send_non_blocking(message).await.unwrap();
+        }
+        let mut received = Vec::new();
+        for _ in messages {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            received.push(msg.unwrap());
+        }
+        // one nack brings the whole batch back, and without a delay each other one can do it again
+        consumer.nack(&received[0]).await.unwrap();
+        consumer
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn batch_is_acked_once_all_of_it_is_in_the_dead_letter_topic() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("dead_letter_batch_{}", rand::random::<u32>());
+        let dead_letter_topic = format!("{topic}_dlq");
+        let messages = [
+            test_data(&topic, 0),
+            test_data(&"x".repeat(5000), 1),
+            test_data(&topic, 2),
+        ];
+
+        let limit = refuse_large_messages(&client, &dead_letter_topic, &messages[1]).await;
+        let mut dead_letters: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(&dead_letter_topic)
+            .with_subscription("dead_letters")
+            .build()
+            .await
+            .unwrap();
+        let mut consumer =
+            nack_batch_to_dead_letters(&client, &topic, &messages, Duration::from_millis(500))
+                .await;
+
+        let error = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        assert!(error.is_err_and(|e| e.starts_with("consumer error")));
+
+        // the batch is still in the topic, and the next attempt succeeds
+        let response = reqwest::Client::new().delete(&limit).send().await.unwrap();
+        assert!(response.status().is_success());
+        let mut received = std::collections::HashSet::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while received.len() < messages.len() {
+            let msg = recv_within(&mut dead_letters, deadline - Instant::now())
+                .await
+                .unwrap_or_else(|e| panic!("only {received:?}: {e}"));
+            received.insert(msg.deserialize().unwrap().msg);
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn refused_dead_letter_does_not_stop_the_others() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("dead_letter_refused_message_{}", rand::random::<u32>());
+        let dead_letter_topic = format!("{topic}_dlq");
+        let messages = [
+            test_data(&topic, 0),
+            test_data(&"x".repeat(5000), 1),
+            test_data(&topic, 2),
+        ];
+        refuse_large_messages(&client, &dead_letter_topic, &messages[1]).await;
+        let mut dead_letters: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic(&dead_letter_topic)
+            .with_subscription("dead_letters")
+            .build()
+            .await
+            .unwrap();
+
+        // without a nack delay, only the delay after a failure limits the attempts
+        let mut consumer =
+            nack_batch_to_dead_letters(&client, &topic, &messages, Duration::ZERO).await;
+        for msg in 3..6 {
+            let receipt = client.send(&topic, &test_data(&topic, msg)).await.unwrap();
+            receipt.await.unwrap();
+        }
+
+        let end = tokio::time::sleep(Duration::from_secs(4));
+        futures::pin_mut!(end);
+        let mut failures = 0;
+        let mut moved = std::collections::BTreeSet::new();
+        loop {
+            tokio::select! {
+                received = consumer.next() => match received.unwrap() {
+                    Ok(msg) => consumer.nack(&msg).await.unwrap(),
+                    Err(_) => failures += 1,
+                },
+                msg = dead_letters.next() => {
+                    moved.insert(msg.unwrap().unwrap().deserialize().unwrap().msg);
+                }
+                _ = &mut end => break,
+            }
+        }
+        // also those of the same batch
+        assert_eq!(moved, [0, 2, 3, 4, 5].into(), "moved");
+        // after 0, 1 and 3 seconds
+        assert!((2..=3).contains(&failures), "{failures} attempts");
     }
 
     #[tokio::test]
