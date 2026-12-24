@@ -1846,6 +1846,165 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
     }
 
+    /// A compacted topic with a batch of which messages 1, 2 and 3 are left, and a batch with
+    /// messages 5 and 6.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn compacted_topic(client: &Pulsar<TokioExecutor>) -> String {
+        let topic = format!("batch_compacted_{}", rand::random::<u32>());
+        let mut msg = 0;
+        for keys in [&["a", "b", "a", "c", "d"][..], &["d", "e"]] {
+            let mut producer = client
+                .producer()
+                .with_topic(&topic)
+                .with_options(crate::ProducerOptions {
+                    batch_size: Some(keys.len() as u32),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let mut receipts = Vec::new();
+            for key in keys {
+                let message = producer::Message {
+                    payload: serde_json::to_vec(&test_data(&topic, msg)).unwrap(),
+                    partition_key: Some(key.to_string()),
+                    ..Default::default()
+                };
+                receipts.push(producer.send_non_blocking(message).await.unwrap());
+                msg += 1;
+            }
+            try_join_all(receipts).await.unwrap();
+        }
+        crate::test_utils::compact_topic(&topic).await;
+        topic
+    }
+
+    /// The broker keeps an empty message for each message that it removed from a batch.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn messages_that_compaction_removed_are_skipped() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = compacted_topic(&client).await;
+        let mut consumer = batch_consumer(&client, &topic, SubType::Exclusive)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_initial_position(InitialPosition::Earliest)
+                    .read_compacted(true),
+            )
+            .build()
+            .await
+            .unwrap();
+        let (numbers, messages) = recv_exactly(&mut consumer, 5).await;
+        assert_eq!(numbers, [1, 2, 3, 5, 6]);
+        let places = messages[..3].iter().map(|msg| {
+            let id = msg.message_id();
+            (id.batch_index.unwrap(), id.batch_size.unwrap())
+        });
+        assert_eq!(Vec::from_iter(places), [(1, 5), (2, 5), (3, 5)]);
+
+        consumer.ack(&messages[0]).await.unwrap();
+        consumer.ack(&messages[2]).await.unwrap();
+        consumer.nack(&messages[1]).await.unwrap();
+        // the broker sends everything again that comes after the nacked message
+        let (numbers, messages) = recv_exactly(&mut consumer, 3).await;
+        assert_eq!(numbers, [2, 5, 6]);
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 2).await;
+        for msg in &messages {
+            consumer.ack(msg).await.unwrap();
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    /// The broker counts them against the permits, so a consumer that does not return them stops.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn messages_that_compaction_removed_give_their_permits_back() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("batch_compacted_permits_{}", rand::random::<u32>());
+        let mut producer = client
+            .producer()
+            .with_topic(&topic)
+            .with_options(crate::ProducerOptions {
+                batch_size: Some(10),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        // compaction leaves the last message of each batch, and the last one with the key "0"
+        for batch in 0..30 {
+            let mut receipts = Vec::new();
+            for index in 0..10 {
+                let msg = batch * 10 + index;
+                let key = if index == 9 { msg } else { 0 };
+                let message = producer::Message {
+                    payload: serde_json::to_vec(&test_data(&topic, msg)).unwrap(),
+                    partition_key: Some(key.to_string()),
+                    ..Default::default()
+                };
+                receipts.push(producer.send_non_blocking(message).await.unwrap());
+            }
+            try_join_all(receipts).await.unwrap();
+        }
+        crate::test_utils::compact_topic(&topic).await;
+
+        let mut consumer = batch_consumer(&client, &topic, SubType::Exclusive)
+            .with_batch_size(10)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_initial_position(InitialPosition::Earliest)
+                    .read_compacted(true),
+            )
+            .build()
+            .await
+            .unwrap();
+        let (numbers, _) = recv_exactly(&mut consumer, 31).await;
+        let mut left = Vec::from_iter((0..30).map(|batch| batch * 10 + 9));
+        left.insert(29, 298);
+        assert_eq!(numbers, left);
+    }
+
+    /// The last message of the batch is one that the application does not get.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn cumulative_ack_covers_the_messages_that_compaction_removed() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = compacted_topic(&client).await;
+        let mut consumer = batch_consumer(&client, &topic, SubType::Exclusive)
+            .with_options(
+                ConsumerOptions::default()
+                    .with_initial_position(InitialPosition::Earliest)
+                    .read_compacted(true),
+            )
+            .build()
+            .await
+            .unwrap();
+        let (numbers, messages) = recv_exactly(&mut consumer, 5).await;
+        assert_eq!(numbers, [1, 2, 3, 5, 6]);
+
+        consumer.cumulative_ack(&messages[1]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 2).await;
+        consumer.cumulative_ack(&messages[2]).await.unwrap();
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 1).await;
+    }
+
     /// All messages of a non-persistent topic have the same id.
     #[tokio::test]
     #[cfg(any(
