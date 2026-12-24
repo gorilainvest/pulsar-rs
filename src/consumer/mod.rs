@@ -591,7 +591,7 @@ mod tests {
             .unwrap()
     }
 
-    fn test_data(topic: &str, msg: u32) -> TestData {
+    pub(super) fn test_data(topic: &str, msg: u32) -> TestData {
         TestData {
             topic: topic.to_owned(),
             msg,
@@ -2111,7 +2111,7 @@ mod tests {
         feature = "tokio-rustls-runtime-ring"
     ))]
     /// Makes the dead letter topic refuse `large`, and returns the URL of the limit.
-    async fn refuse_large_messages(
+    pub(super) async fn refuse_large_messages(
         client: &Pulsar<TokioExecutor>,
         dead_letter_topic: &str,
         large: &TestData,
