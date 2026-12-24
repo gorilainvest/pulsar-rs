@@ -591,7 +591,7 @@ mod tests {
             .unwrap()
     }
 
-    fn test_data(topic: &str, msg: u32) -> TestData {
+    pub(super) fn test_data(topic: &str, msg: u32) -> TestData {
         TestData {
             topic: topic.to_owned(),
             msg,
@@ -2111,7 +2111,7 @@ mod tests {
         feature = "tokio-rustls-runtime-ring"
     ))]
     /// Makes the dead letter topic refuse `large`, and returns the URL of the limit.
-    async fn refuse_large_messages(
+    pub(super) async fn refuse_large_messages(
         client: &Pulsar<TokioExecutor>,
         dead_letter_topic: &str,
         large: &TestData,
@@ -2146,6 +2146,7 @@ mod tests {
         client: &Pulsar<TokioExecutor>,
         topic: &str,
         messages: &[TestData],
+        compression: Option<crate::compression::Compression>,
         nack_delay: Duration,
     ) -> Consumer<TestData, TokioExecutor> {
         let mut consumer: Consumer<TestData, _> = client
@@ -2166,6 +2167,7 @@ mod tests {
             .with_topic(topic)
             .with_options(crate::ProducerOptions {
                 batch_size: Some(messages.len() as u32),
+                compression,
                 ..Default::default()
             })
             .build()
@@ -2208,9 +2210,14 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let mut consumer =
-            nack_batch_to_dead_letters(&client, &topic, &messages, Duration::from_millis(500))
-                .await;
+        let mut consumer = nack_batch_to_dead_letters(
+            &client,
+            &topic,
+            &messages,
+            None,
+            Duration::from_millis(500),
+        )
+        .await;
 
         let error = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
         assert!(error.is_err_and(|e| e.starts_with("consumer error")));
@@ -2238,13 +2245,43 @@ mod tests {
     async fn refused_dead_letter_does_not_stop_the_others() {
         let client = crate::test_utils::new_pulsar().await;
         let topic = format!("dead_letter_refused_message_{}", rand::random::<u32>());
+        let large = test_data(&"x".repeat(5000), 1);
+        refuse_large_messages(&client, &format!("{topic}_dlq"), &large).await;
+        assert_only_this_dead_letter_is_refused(&client, &topic, large, None).await;
+    }
+
+    #[tokio::test]
+    #[cfg(all(
+        feature = "lz4",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn dead_letter_above_the_limit_of_the_broker_does_not_stop_the_others() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("dead_letter_too_large_{}", rand::random::<u32>());
+        // it is small enough for the original topic, but dead letters are not compressed
+        let large = test_data(&"x".repeat(6_000_000), 1);
+        let compression = Some(crate::compression::Compression::Lz4(Default::default()));
+        assert_only_this_dead_letter_is_refused(&client, &topic, large, compression).await;
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    /// Sends `large` between small messages, and all of them must get to `<topic>_dlq` but this one.
+    async fn assert_only_this_dead_letter_is_refused(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        large: TestData,
+        compression: Option<crate::compression::Compression>,
+    ) {
         let dead_letter_topic = format!("{topic}_dlq");
-        let messages = [
-            test_data(&topic, 0),
-            test_data(&"x".repeat(5000), 1),
-            test_data(&topic, 2),
-        ];
-        refuse_large_messages(&client, &dead_letter_topic, &messages[1]).await;
+        let messages = [test_data(topic, 0), large, test_data(topic, 2)];
         let mut dead_letters: Consumer<TestData, _> = client
             .consumer()
             .with_topic(&dead_letter_topic)
@@ -2255,9 +2292,9 @@ mod tests {
 
         // without a nack delay, only the delay after a failure limits the attempts
         let mut consumer =
-            nack_batch_to_dead_letters(&client, &topic, &messages, Duration::ZERO).await;
+            nack_batch_to_dead_letters(client, topic, &messages, compression, Duration::ZERO).await;
         for msg in 3..6 {
-            let receipt = client.send(&topic, &test_data(&topic, msg)).await.unwrap();
+            let receipt = client.send(topic, &test_data(topic, msg)).await.unwrap();
             receipt.await.unwrap();
         }
 
@@ -2622,6 +2659,7 @@ mod tests {
             &client,
             &topic,
             &[test_data(&topic, 0)],
+            None,
             Duration::from_millis(500),
         )
         .await;

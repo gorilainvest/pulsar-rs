@@ -409,6 +409,8 @@ pub struct ConnectionSender<Exe: Executor> {
     operation_timeout: Duration,
     closed_producers: ClosedProducers,
     creations: Creations,
+    /// announced by the broker, for the metadata and the payload of a message together
+    max_message_size: Option<u32>,
 }
 
 impl<Exe: Executor> ConnectionSender<Exe> {
@@ -425,6 +427,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         operation_timeout: Duration,
         closed_producers: ClosedProducers,
         creations: Creations,
+        max_message_size: Option<u32>,
     ) -> ConnectionSender<Exe> {
         ConnectionSender {
             connection_id,
@@ -438,7 +441,25 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             operation_timeout,
             closed_producers,
             creations,
+            max_message_size,
         }
+    }
+
+    /// Refuses a message above the limit of the broker, as the Java client does. The broker accepts
+    /// a little more, and then closes the connection, so all other requests on it fail too.
+    fn check_size(&self, message: &Message) -> Result<(), ConnectionError> {
+        let (Some(max_message_size), Some(payload)) = (self.max_message_size, &message.payload)
+        else {
+            return Ok(());
+        };
+        let size = prost::Message::encoded_len(&payload.metadata) + payload.data.len();
+        if size > max_message_size as usize {
+            return Err(ConnectionError::MessageTooLarge {
+                size,
+                max_message_size,
+            });
+        }
+        Ok(())
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -458,6 +479,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
             sequence_id,
         };
         let msg = messages::send(producer_id, producer_name, sequence_id, message);
+        self.check_size(&msg)?;
         let via = if block_if_queue_full {
             SendChannel::DataBlocking
         } else {
@@ -1438,7 +1460,7 @@ impl<Exe: Executor> Connection<Exe> {
             .await?;
 
         let msg = stream.next().await;
-        match msg {
+        let connected = match msg {
             Some(Ok(Message {
                 command:
                     proto::BaseCommand {
@@ -1463,6 +1485,9 @@ impl<Exe: Executor> Connection<Exe> {
             Some(Err(e)) => Err(e),
             None => Err(ConnectionError::Disconnected),
         }?;
+        let max_message_size = connected
+            .max_message_size
+            .and_then(|size| u32::try_from(size).ok());
 
         let (mut sink, stream) = stream.split();
         // Data plane: bounded so that producer Send commands experience natural
@@ -1565,6 +1590,7 @@ impl<Exe: Executor> Connection<Exe> {
             operation_timeout,
             closed_producers,
             creations,
+            max_message_size,
         );
 
         Ok(sender)
@@ -2300,6 +2326,7 @@ mod tests {
             Duration::from_secs(5),
             Default::default(),
             creations.clone(),
+            None,
         );
         // the ids of the requests are 0, 1, 2 and 3
         let create = |id| sender.create_producer("topic".into(), id, None, Default::default());

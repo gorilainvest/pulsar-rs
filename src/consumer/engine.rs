@@ -150,6 +150,10 @@ impl DeadLetterPause {
     /// each of the `attempts` that this entry had before.
     fn send_failed(&mut self, error: &Error, attempts: u32, now: Instant) -> Duration {
         let delay = dead_letter_backoff(attempts);
+        if is_message_too_large(error) {
+            // not sent, so this says nothing about the topic
+            return delay;
+        }
         if is_message_refused(error) {
             // the topic works: a pause would only stop the other dead letters
             *self = Self::default();
@@ -169,13 +173,23 @@ fn dead_letter_backoff(failures: u32) -> Duration {
         .min(MAX_DEAD_LETTER_PAUSE)
 }
 
-/// Whether the broker answered that it does not take this message, for example because it is
-/// larger than the limit of the topic.
+/// Whether only this message cannot go: the client did not send it, or the broker answered that it
+/// does not take it, for example because it is larger than the limit of the topic.
 fn is_message_refused(error: &Error) -> bool {
+    is_message_too_large(error)
+        || matches!(
+            error,
+            Error::Producer(ProducerError::Connection(
+                ConnectionError::UnexpectedResponse(_)
+            ))
+        )
+}
+
+fn is_message_too_large(error: &Error) -> bool {
     matches!(
         error,
         Error::Producer(ProducerError::Connection(
-            ConnectionError::UnexpectedResponse(_)
+            ConnectionError::MessageTooLarge { .. }
         ))
     )
 }
@@ -1177,11 +1191,16 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     match sent {
                         // a new attempt skips it
                         Ok(()) => {
+                            self.dead_letter_pause = DeadLetterPause::default();
                             self.batch_acks.ack(&message_id, Some(generation), false);
                         }
                         Err(e) => {
-                            // the topic refused only this message: the others can still go
+                            // only this message cannot go: the others still can
                             let refused = is_message_refused(&e);
+                            if refused && !is_message_too_large(&e) {
+                                // the broker answered, so the topic works
+                                self.dead_letter_pause = DeadLetterPause::default();
+                            }
                             dead_letter_failure = Some((e, attempts, redelivery_count));
                             if !refused {
                                 break;
@@ -1211,7 +1230,6 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         // all messages of an entry have the same redelivery count, and one ack covers them all:
         // acked before the last one is sent, the others would be lost if a later send fails
         if dead_lettered {
-            self.dead_letter_pause = DeadLetterPause::default();
             self.remove_entry_from_unacked(&entry_id);
             self.ack(entry_id, None, false).await;
         }
@@ -2013,6 +2031,74 @@ mod tests {
             let delay = pause.send_failed(&refused, attempts, now);
             assert_eq!(delay, Duration::from_secs(expected));
             assert_eq!(pause.remaining(now), None);
+        }
+    }
+
+    #[test]
+    fn message_that_is_too_large_does_not_change_the_dead_letter_pause() {
+        let too_large = ConnectionError::MessageTooLarge {
+            size: 2,
+            max_message_size: 1,
+        };
+        let too_large = Error::Producer(ProducerError::Connection(too_large));
+        let disconnected = Error::Connection(ConnectionError::Disconnected);
+        let mut now = Instant::now();
+        let mut pause = DeadLetterPause::default();
+        for expected in [1, 2, 4] {
+            pause.send_failed(&disconnected, 0, now);
+            assert_eq!(pause.remaining(now), Some(Duration::from_secs(expected)));
+            now += Duration::from_secs(expected);
+
+            let delay = pause.send_failed(&too_large, 3, now);
+            assert_eq!(delay, Duration::from_secs(8));
+            assert_eq!(pause.remaining(now), None);
+        }
+    }
+
+    /// The topic works if it accepted or refused a message, also if the next one is too large.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn message_that_is_too_large_does_not_hide_that_the_dead_letter_topic_works() {
+        use crate::consumer::tests::{refuse_large_messages, test_data};
+
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        let dead_letter_topic = format!("dead_letter_works_{}", rand::random::<u32>());
+        let refused = test_data(&"x".repeat(5000), 1);
+        refuse_large_messages(&engine.client, &dead_letter_topic, &refused).await;
+        engine.dead_letter_policy = Some(DeadLetterPolicy {
+            max_redeliver_count: 1,
+            dead_letter_topic,
+        });
+
+        for (entry_id, first) in [(1, 10), (2, 5000)] {
+            let mut data = Vec::new();
+            for size in [first, 6_000_000] {
+                crate::message::BatchedMessage {
+                    metadata: proto::SingleMessageMetadata {
+                        payload_size: size as i32,
+                        ..Default::default()
+                    },
+                    payload: vec![0; size],
+                }
+                .serialize(&mut data);
+            }
+            let mut batch = batch_of_three(entry_id);
+            batch.command.message.as_mut().unwrap().redelivery_count = Some(1);
+            let payload = batch.payload.as_mut().unwrap();
+            payload.metadata.num_messages_in_batch = Some(2);
+            payload.data = data;
+
+            engine.dead_letter_pause.failures = 3;
+            let error = engine.process_message(batch).await.unwrap_err();
+            assert!(is_message_too_large(&error), "{error}");
+            assert_eq!(
+                engine.dead_letter_pause.failures, 0,
+                "first message: {first}"
+            );
         }
     }
 
