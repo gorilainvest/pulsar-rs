@@ -836,14 +836,6 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn ack(&mut self, message_id: MessageIdData, generation: Option<u64>, cumulative: bool) {
-        if cumulative && matches!(self.sub_type, SubType::Shared | SubType::KeyShared) {
-            // the broker ignores it
-            error!(
-                "no cumulative acks on a {:?} subscription: {:?}",
-                self.sub_type, message_id
-            );
-            return;
-        }
         // the application is done with the message, whether or not the ack can be sent now
         if let Some(tracker) = self.negative_ack_tracker.as_mut() {
             if cumulative {
@@ -1778,10 +1770,6 @@ mod tests {
         for id in [before, message(0), message(1), message(2), after] {
             engine.unacked_messages.insert(id, Instant::now());
         }
-
-        // a shared subscription has no cumulative acks
-        engine.ack(message(1), None, true).await;
-        assert_eq!(engine.unacked_messages.len(), 5);
 
         engine.sub_type = SubType::Exclusive;
         engine.ack(message(1), None, true).await;
