@@ -100,6 +100,9 @@ pub enum ConnectionError {
     UnexpectedResponse(String),
     /// The client did not send the message, because it is above the limit of the broker. If a batch
     /// is too large, all its messages fail.
+    ///
+    /// After a reconnection, the client sends the unconfirmed messages again. If the new broker has a
+    /// lower limit, they can fail with this error although the topic already has them.
     MessageTooLarge {
         /// of the metadata and the payload, after compression
         size: usize,

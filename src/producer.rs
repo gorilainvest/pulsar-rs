@@ -416,7 +416,9 @@ impl<Exe: Executor> Producer<Exe> {
     /// ```
     ///
     /// A message above the size limit of the broker is not sent, and fails with
-    /// [`crate::error::ConnectionError::MessageTooLarge`].
+    /// [`crate::error::ConnectionError::MessageTooLarge`]. This function returns the error, but in a
+    /// batch the returned future has it, inside [`ProducerError::Batch`]. The future also has the
+    /// error if the message becomes too large after a reconnection to a broker with a lower limit.
     ///
     /// Usage:
     ///
