@@ -20,6 +20,8 @@ pub struct Message<T> {
     /// contains the message's id and batch size data
     pub message_id: MessageData,
     redelivery_count: Option<u32>,
+    /// see `BatchAckTracker::generation`
+    pub(crate) generation: Option<u64>,
     pub(super) _phantom: PhantomData<T>,
 }
 
@@ -39,6 +41,7 @@ impl<T> Message<T> {
             message_id,
             payload,
             redelivery_count,
+            generation: None,
             _phantom: PhantomData,
         }
     }
