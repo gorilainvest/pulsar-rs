@@ -38,6 +38,8 @@ pub struct TopicConsumer<T: DeserializeMessage, Exe: Executor> {
     topic: String,
     messages: Pin<Box<InternalMessageIdDataReceiver>>,
     engine_tx: mpsc::UnboundedSender<InternalEngineMessage<Exe>>,
+    /// see `ConsumerEngine::oldest_generation`
+    oldest_generation: Arc<AtomicU64>,
     data_type: PhantomData<fn(Payload) -> T::Output>,
     pub(crate) dead_letter_policy: Option<DeadLetterPolicy>,
     pub(super) last_message_received: Option<DateTime<Utc>>,
@@ -107,6 +109,7 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             dead_letter_policy.clone(),
             options.clone(),
         );
+        let oldest_generation = c.oldest_generation.clone();
         let engine_task = client.executor.spawn(Box::pin(async move {
             c.engine()
                 .map(|res| {
@@ -124,6 +127,7 @@ impl<T: DeserializeMessage, Exe: Executor> TopicConsumer<T, Exe> {
             topic,
             messages: Box::pin(rx),
             engine_tx,
+            oldest_generation,
             data_type: PhantomData,
             dead_letter_policy,
             last_message_received: None,
@@ -333,10 +337,17 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.messages.as_mut().poll_next(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(Ok((id, payload, redelivery_count, generation)))) => {
+        let next = loop {
+            match futures::ready!(self.messages.as_mut().poll_next(cx)) {
+                // from before a reconnection: the broker sends it again
+                Some(Ok((.., generation)))
+                    if generation < self.oldest_generation.load(Ordering::Acquire) => {}
+                next => break next,
+            }
+        };
+        match next {
+            None => Poll::Ready(None),
+            Some(Ok((id, payload, redelivery_count, generation))) => {
                 self.last_message_received = Some(Utc::now());
                 self.messages_received += 1;
                 if self.config.unacked_message_redelivery_delay.is_some() {
@@ -349,7 +360,7 @@ impl<T: DeserializeMessage, Exe: Executor> Stream for TopicConsumer<T, Exe> {
                 message.generation = Some(generation);
                 Poll::Ready(Some(Ok(message)))
             }
-            Poll::Ready(Some(Err(e))) => {
+            Some(Err(e)) => {
                 error!("we are using in the single-consumer and we got an error, {e}");
                 Poll::Ready(Some(Err(e)))
             }
@@ -408,6 +419,7 @@ mod tests {
                 topic: "persistent://public/default/topic".to_string(),
                 messages: Box::pin(messages_rx),
                 engine_tx,
+                oldest_generation: Arc::default(),
                 data_type: PhantomData,
                 dead_letter_policy: None,
                 last_message_received: None,

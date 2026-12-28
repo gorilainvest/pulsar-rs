@@ -564,15 +564,18 @@ mod tests {
     /// Makes the writer of the connection of the consumer fail, as a failed write would: further
     /// sends fail. The connection error is left for the engines sharing the connection to take.
     async fn kill_writer(consumer: &mut Consumer<TestData, TokioExecutor>) {
+        let connection = connection_of(consumer).await;
+        connection.sender().simulate_writer_failure();
+    }
+
+    /// The connection of a consumer. During a reconnection, it is the new one.
+    async fn connection_of(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+    ) -> std::sync::Arc<crate::connection::Connection<TokioExecutor>> {
         let InnerConsumer::Single(single) = &mut consumer.inner else {
             panic!("expected a single topic consumer");
         };
-        single
-            .connection()
-            .await
-            .unwrap()
-            .sender()
-            .simulate_writer_failure();
+        single.connection().await.unwrap()
     }
 
     async fn consumer_with(
@@ -1249,14 +1252,15 @@ mod tests {
         expected: u64,
     ) {
         let mut last = None;
-        for _ in 0..50 {
+        // the client waits 5 s before it subscribes again to a topic that was still closing
+        for _ in 0..150 {
             last = stat(&crate::test_utils::subscription_stats(topic, "sub").await);
             if last == Some(expected) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        panic!("the broker still reports {last:?} after 5 s, expected {expected}");
+        panic!("the broker still reports {last:?} after 15 s, expected {expected}");
     }
 
     /// Receives 3 messages of 50 with a receive queue of 5, and waits until the queue is full.
@@ -1976,47 +1980,137 @@ mod tests {
 
     /// The broker sends everything again that is not acked. The client must not deliver the copies
     /// that it holds from before, or each key goes back: 3, 4, 5, 3, 4, 5. As
-    /// `testOrderingAfterReconnects` of the Java client.
+    /// `testOrderingAfterReconnects` of the Java client. The small receive queue is full, and one
+    /// more message waits for room.
     #[tokio::test]
-    #[ignore = "the consumer keeps its receive queue when it reconnects"]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn key_shared_keeps_the_order_of_each_key_after_a_reconnection() {
+    async fn messages_come_once_and_in_order_after_a_reconnection() {
         const KEYS: u32 = 3;
         let client = crate::test_utils::new_pulsar().await;
-        let topic = format!("key_shared_reconnect_{}", rand::random::<u32>());
-        let mut consumer = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
-        send_with_keys(&client, &topic, 0..60, KEYS).await;
-        let mut received = Vec::new();
-        for _ in 0..10 {
-            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
-                .await
-                .unwrap();
-            consumer.ack(&msg).await.unwrap();
-            received.push(msg.deserialize().unwrap().msg);
-        }
+        let case = |sub_type, receiver_queue_size| {
+            let client = client.clone();
+            async move {
+                let topic = format!("ordered_reconnect_{}", rand::random::<u32>());
+                let mut consumer =
+                    new_consumer(&client, &topic, sub_type, receiver_queue_size, None).await;
+                send_with_keys(&client, &topic, 0..60, KEYS).await;
+                // the consumer holds all of them
+                wait_for_stat(&topic, |s| s["msgOutCounter"].as_u64(), 60).await;
+                crate::test_utils::unload_topic("public", "default", &topic).await;
+                let consumers =
+                    |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+                wait_for_stat(&topic, consumers, 1).await;
+                connection_of(&mut consumer).await;
 
-        // the consumer holds the other 50
-        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 50).await;
-        crate::test_utils::unload_topic("public", "default", &topic).await;
-        let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
-        wait_for_stat(&topic, consumers, 1).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+                let received = recv_all(&mut consumer, 60).await;
+                for key in 0..KEYS {
+                    let of_key = |n: &u32| n % KEYS == key;
+                    assert_eq!(
+                        received.iter().copied().filter(of_key).collect::<Vec<_>>(),
+                        (0..60).filter(of_key).collect::<Vec<_>>(),
+                        "{sub_type:?}, receive queue of {receiver_queue_size}"
+                    );
+                }
+            }
+        };
+        futures::join!(
+            case(SubType::KeyShared, 1000),
+            case(SubType::KeyShared, 5),
+            case(SubType::Exclusive, 1000),
+            case(SubType::Failover, 1000),
+        );
+    }
 
-        received.extend(recv_all(&mut consumer, 50).await);
-        for key in 0..KEYS {
-            let of_key: Vec<_> = received
-                .iter()
-                .copied()
-                .filter(|n| n % KEYS == key)
-                .collect();
-            // the same message twice in a row is allowed
-            assert!(of_key.is_sorted(), "key {key} goes back: {of_key:?}");
-            assert_eq!(HashSet::<u32>::from_iter(of_key).len(), 20, "key {key}");
+    /// The application goes on during the reconnection, with messages from before. The broker must
+    /// have the acks for them before it sends messages again.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reconnection_does_not_send_a_busy_application_back() {
+        let case = |sub_type| async move {
+            // the cases must not share a connection
+            let client = crate::test_utils::new_pulsar().await;
+            // One read of the broker. Pulsar 2.11.4 sometimes stops after the first one, until the
+            // topic gets a new message.
+            let topic = topic_with_messages(&client, "busy_reconnect", 100, None).await;
+            let mut consumer = new_consumer(&client, &topic, sub_type, 1000, None).await;
+            let mut received = Vec::new();
+            loop {
+                // copies come right after the last message, a reconnection can take longer
+                let done = received.last() == Some(&99);
+                let wait = Duration::from_secs(if done { 1 } else { 15 });
+                let Ok(msg) = recv_within(&mut consumer, wait).await else {
+                    break;
+                };
+                received.push(msg.deserialize().unwrap().msg);
+                if received.len() == 20 {
+                    kill_writer(&mut consumer).await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                consumer.ack(&msg).await.unwrap();
+            }
+
+            // the message that the application had in hand can come twice in a row
+            assert!(received.is_sorted(), "{sub_type:?} goes back: {received:?}");
+            received.dedup();
+            assert_eq!(received, Vec::from_iter(0..100));
+        };
+        futures::join!(case(SubType::KeyShared), case(SubType::Exclusive));
+    }
+
+    /// The engine handles the first ack, finds the connection dead, and the others wait.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_batch_that_is_acked_during_a_reconnection_is_done() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "batch_acked_late", 3, Some(3)).await;
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, None).await;
+        let (_, messages) = recv_exactly(&mut consumer, 3).await;
+        kill_writer(&mut consumer).await;
+        for msg in &messages {
+            consumer.ack(msg).await.unwrap();
         }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        assert!(recv_within(&mut consumer, Duration::from_millis(700))
+            .await
+            .is_err());
+    }
+
+    /// The broker does not send them again.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reconnection_does_not_lose_the_messages_of_a_non_persistent_topic() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!(
+            "non-persistent://public/default/reconnect_{}",
+            rand::random::<u32>()
+        );
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 5, None).await;
+        send_batch(&client, &topic, 0..10).await;
+        send_batch(&client, &topic, 10..20).await;
+        // the answer comes after the messages, on the same connection
+        consumer.check_connection().await.unwrap();
+
+        kill_writer(&mut consumer).await;
+        while !connection_of(&mut consumer).await.is_valid() {}
+
+        let numbers = recv_exactly(&mut consumer, 20).await.0;
+        assert_eq!(numbers, Vec::from_iter(0..20));
     }
 
     /// The application never answers for one message, or it nacks it once in between. As
@@ -2492,9 +2586,8 @@ mod tests {
         let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
         wait_for_stat(&topic, consumers, 1).await;
 
-        // the first message, the receive queue and the message that waits for it
         let duplicates = duplicates_in_backlog(&mut consumer, &topic, 500).await;
-        assert!(duplicates <= 12, "{duplicates} duplicates");
+        assert_eq!(duplicates, 0);
     }
 
     #[tokio::test]
