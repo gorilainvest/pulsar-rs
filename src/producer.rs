@@ -2153,6 +2153,92 @@ pub(crate) mod tests {
         assert_eq!(refused, [true, true, false, false]);
     }
 
+    /// A broker with a lower limit refuses a message that waits for its receipt when the client sends
+    /// it again. The messages after it still have to go.
+    #[tokio::test]
+    async fn resend_above_a_lower_limit_does_not_stop_the_messages_after_it() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        use futures::{SinkExt, StreamExt};
+        use tokio_util::codec::Framed;
+
+        use crate::message::Codec;
+
+        // between the client and the broker: it cuts the connection at the third message, and
+        // announces a lower limit after that
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("pulsar://{}", listener.local_addr().unwrap());
+        let proxy_url = url.clone();
+        let cut = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (url, cut) = (proxy_url.clone(), cut.clone());
+                tokio::spawn(async move {
+                    let broker = tokio::net::TcpStream::connect("127.0.0.1:6650")
+                        .await
+                        .unwrap();
+                    let mut client = Framed::new(client, Codec);
+                    let mut broker = Framed::new(broker, Codec);
+                    loop {
+                        tokio::select! {
+                            Some(Ok(message)) = client.next() => {
+                                if !cut.load(SeqCst) {
+                                    if let Some(send) = &message.command.send {
+                                        if send.sequence_id == 2 {
+                                            cut.store(true, SeqCst);
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                broker.send(message).await.unwrap();
+                            }
+                            Some(Ok(mut message)) = broker.next() => {
+                                if let Some(connected) = &mut message.command.connected {
+                                    let limit = if cut.load(SeqCst) { 1000 } else { 5000 };
+                                    connected.max_message_size = Some(limit);
+                                }
+                                if let Some(lookup) = &mut message.command.lookup_topic_response {
+                                    lookup.broker_service_url = Some(url.clone());
+                                }
+                                if client.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                            else => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let pulsar = Pulsar::builder(url, TokioExecutor).build().await.unwrap();
+        let topic = format!("producer_lower_limit_{}", rand::random::<u32>());
+        let mut producer = pulsar.producer().with_topic(topic).build().await.unwrap();
+        let mut receipts = Vec::new();
+        for size in [10, 2000, 10] {
+            receipts.push(producer.send_non_blocking("x".repeat(size)).await.unwrap());
+        }
+        let results = tokio::time::timeout(Duration::from_secs(10), future::join_all(receipts))
+            .await
+            .expect("a message got no result");
+        assert!(results[0].is_ok(), "{:?}", results[0]);
+        assert!(
+            matches!(
+                results[1],
+                Err(Error::Producer(ProducerError::Connection(
+                    ConnectionError::MessageTooLarge {
+                        max_message_size: 1000,
+                        ..
+                    }
+                )))
+            ),
+            "{:?}",
+            results[1]
+        );
+        assert!(results[2].is_ok(), "{:?}", results[2]);
+    }
+
     #[tokio::test]
     async fn dropped_creation_does_not_leave_a_producer_on_the_broker() {
         let pulsar = test_utils::new_pulsar().await;

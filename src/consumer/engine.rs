@@ -2102,6 +2102,31 @@ mod tests {
         }
     }
 
+    /// The client did not send the message, so this says nothing about the topic.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn message_that_is_too_large_does_not_reset_the_dead_letter_pause() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.dead_letter_policy = Some(DeadLetterPolicy {
+            max_redeliver_count: 1,
+            dead_letter_topic: format!("dead_letter_no_reset_{}", rand::random::<u32>()),
+        });
+        let mut message = batch_of_three(1);
+        message.command.message.as_mut().unwrap().redelivery_count = Some(1);
+        let payload = message.payload.as_mut().unwrap();
+        payload.metadata.num_messages_in_batch = None;
+        payload.data = vec![0; 6_000_000];
+
+        engine.dead_letter_pause.failures = 3;
+        let error = engine.process_message(message).await.unwrap_err();
+        assert!(is_message_too_large(&error), "{error}");
+        assert_eq!(engine.dead_letter_pause.failures, 3);
+    }
+
     #[test]
     fn nack_handling_uses_tracker_with_zero_delay_immediate_redelivery() {
         let now = Instant::now();
