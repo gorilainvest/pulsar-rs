@@ -33,7 +33,7 @@ use crate::{
         proto::{command_subscribe::SubType, MessageIdData},
         Message as RawMessage,
     },
-    producer::Message,
+    producer::{Message, Producer},
     proto,
     proto::{BaseCommand, CommandCloseConsumer, CommandMessage},
     retry_op::{retry_subscribe_consumer_without_flow, send_initial_flow},
@@ -209,6 +209,8 @@ pub struct ConsumerEngine<Exe: Executor> {
     /// stops the engine
     reconnect_requested: bool,
     dead_letter_policy: Option<DeadLetterPolicy>,
+    /// created for the first dead letter
+    dead_letter_producer: Option<Producer<Exe>>,
     dead_letter_pause: DeadLetterPause,
     options: ConsumerOptions,
 }
@@ -262,6 +264,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             pending_acks: Vec::new(),
             reconnect_requested: false,
             dead_letter_policy,
+            dead_letter_producer: None,
             dead_letter_pause: DeadLetterPause::default(),
             options,
         }
@@ -1130,14 +1133,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         event_time: metadata.event_time,
                         ..Default::default()
                     };
-                    let sent = match self
-                        .client
-                        .send(&dead_letter_policy.dead_letter_topic, message)
-                        .await
-                    {
-                        Ok(receipt) => receipt.await,
-                        Err(e) => Err(e),
-                    };
+                    let dead_letter_topic = dead_letter_policy.dead_letter_topic.clone();
+                    let sent = self.send_dead_letter(dead_letter_topic, message).await;
                     dead_lettered = true;
                     if let Err(e) = sent {
                         // the topic refused only this message: the others can still go
@@ -1171,6 +1168,46 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             self.ack(entry_id, false).await;
         }
         Ok(())
+    }
+
+    /// Sends a message to the dead letter topic, and fails after `operation_timeout`.
+    ///
+    /// Not with [`Pulsar::send`]: its task creates the producers of all topics one by one, so a
+    /// topic that refuses producers blocks every user of the client.
+    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    async fn send_dead_letter(&mut self, topic: String, message: Message) -> Result<(), Error> {
+        let mut client = self.client.clone();
+        // the engine waits for each attempt, so a refused creation is only tried again after the
+        // pause
+        client.operation_retry_options.max_retries = Some(0);
+        let operation_timeout = client.operation_retry_options.operation_timeout;
+        let producer = &mut self.dead_letter_producer;
+        // on the heap: the creation of a producer would make the future of the engine too large
+        let send = Box::pin(async {
+            let producer = match producer {
+                Some(producer) => producer,
+                None => producer.insert(client.producer().with_topic(&topic).build().await?),
+            };
+            producer.send_non_blocking(message).await?.await?;
+            Ok(())
+        });
+
+        let sent = Self::timeout(send, operation_timeout)
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectionError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out sending a message to the dead letter topic {topic}"),
+                ))
+                .into())
+            });
+        if sent.as_ref().is_err_and(|e| !is_message_refused(e)) {
+            // it would try to create itself again during the whole next attempt, but with several
+            // partitions the next attempt goes to another one, and a new producer needs all of them
+            self.dead_letter_producer
+                .take_if(|producer| producer.partitions().is_none());
+        }
+        sent
     }
 
     /// Re-sends the acks that failed on the previous connection. The message ids are still valid
@@ -1346,6 +1383,61 @@ mod tests {
         consumer::negative_ack_tracker::{NegativeAckSchedule, NegativeAckTracker},
         message::proto::MessageIdData,
     };
+
+    /// The client looks a topic up again without a limit, so only the time limit ends the attempt.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn dead_letter_fails_while_its_topic_has_no_broker() {
+        use crate::producer::tests::{NotReadyAfterClose, Refused};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("pulsar://{}", listener.local_addr().unwrap());
+        let broker = NotReadyAfterClose::new(Refused::Lookup);
+        broker.closed.store(true, Ordering::SeqCst);
+        let broker_url = url.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(broker.clone().serve(stream, broker_url.clone()));
+            }
+        });
+        let client: Pulsar<_> = Pulsar::builder(url, crate::TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: Duration::from_millis(500),
+                retry_delay: Duration::from_millis(50),
+                max_retries: None,
+            })
+            .build()
+            .await
+            .unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        let mut engine = ConsumerEngine::new(
+            client,
+            connection,
+            "persistent://public/default/topic".to_string(),
+            "sub".to_string(),
+            SubType::Shared,
+            1,
+            None,
+            mpsc::channel(10).0,
+            mpsc::unbounded().1,
+            mpsc::unbounded().1,
+            10,
+            None,
+            None,
+            None,
+            None,
+            ConsumerOptions::default(),
+        );
+
+        let topic = "persistent://public/default/dead-letters".to_string();
+        let sent = engine.send_dead_letter(topic, Message::default());
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(sent.expect("the consumer still waits").is_err());
+    }
 
     /// The connection dies before the first loop iteration, the reconnection fails, and the
     /// application dropped the consumer.
