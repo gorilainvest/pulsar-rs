@@ -2074,6 +2074,9 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         crate::test_utils::unload_topic("public", "default", &topic).await;
+        // the unload can return before the close is here, and acks sent in between are lost
+        let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+        wait_for_stat(&topic, consumers, 1).await;
 
         // the first message, the receive queue and the message that waits for it
         let duplicates = duplicates_in_backlog(&mut consumer, &topic, 500).await;
