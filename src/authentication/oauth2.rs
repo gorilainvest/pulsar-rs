@@ -524,6 +524,39 @@ mod tests {
         assert!(result.unwrap_err().contains("500"));
     }
 
+    /// The server accepts the connection and stays silent, so that nothing but a time limit ends
+    /// the wait.
+    #[tokio::test]
+    #[ignore = "nothing limits the time to find the token endpoint"]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_login_server_that_never_answers_does_not_block_the_creation_of_a_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let params = OAuth2Params {
+            issuer_url: format!("http://{}", listener.local_addr().unwrap()),
+            credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
+            audience: None,
+            scope: None,
+        };
+        let build = crate::Pulsar::builder("pulsar://127.0.0.1:6650", crate::TokioExecutor)
+            .with_auth_provider(OAuth2Authentication::client_credentials(params))
+            .with_connection_retry_options(crate::ConnectionRetryOptions {
+                connection_timeout: std::time::Duration::from_millis(500),
+                max_retries: 0,
+                ..Default::default()
+            })
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: std::time::Duration::from_millis(500),
+                ..Default::default()
+            })
+            .build();
+        let built = tokio::time::timeout(std::time::Duration::from_secs(5), build).await;
+        assert!(built.expect("still waiting for the login server").is_err());
+    }
+
     #[tokio::test]
     async fn auth_data_returns_retriable_error() {
         let params = OAuth2Params {

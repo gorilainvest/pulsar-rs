@@ -360,3 +360,108 @@ fn convert_lookup_response(
         authoritative,
     })
 }
+
+#[cfg(all(
+    test,
+    any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    )
+))]
+mod tests {
+    use std::time::Duration;
+
+    use crate::{
+        proto::command_lookup_topic_response::LookupType,
+        test_utils::{encode, lookup_answer, Answer, FakeBroker},
+        Pulsar, TokioExecutor,
+    };
+
+    async fn client(url: &str) -> Pulsar<TokioExecutor> {
+        Pulsar::builder(url, TokioExecutor).build().await.unwrap()
+    }
+
+    /// The second broker owns the topic only for a lookup that carries on the `authoritative` of
+    /// the first one, as `TestLookupWithRedirect` of the Go client.
+    #[tokio::test]
+    async fn lookup_follows_a_redirect_to_the_broker_of_the_topic() {
+        let owner = FakeBroker::start(|_, command| match &command.lookup_topic {
+            Some(lookup) if lookup.authoritative != Some(true) => Answer::CloseConnection,
+            _ => Answer::Usual,
+        })
+        .await;
+        let owner_url = owner.url.clone();
+        let first = FakeBroker::start(move |_, command| match &command.lookup_topic {
+            Some(lookup) => Answer::Bytes(encode(lookup_answer(
+                lookup.request_id,
+                LookupType::Redirect,
+                &owner_url,
+                false,
+            ))),
+            None => Answer::Usual,
+        })
+        .await;
+
+        let address = client(&first.url)
+            .await
+            .lookup_topic("topic")
+            .await
+            .unwrap();
+        assert_eq!(address.url.as_str(), owner.url);
+        assert!(!address.proxy);
+        for broker in [&first, &owner] {
+            assert_eq!(broker.commands(|c| c.lookup_topic.clone()).len(), 1);
+        }
+    }
+
+    /// Every connection goes to the address of the proxy, and names the broker behind it.
+    #[tokio::test]
+    async fn lookup_through_a_proxy_names_the_broker_behind_it() {
+        let proxy = FakeBroker::start(|connection, command| match &command.lookup_topic {
+            Some(lookup) => {
+                let (response, broker) = match connection {
+                    0 => (LookupType::Redirect, "pulsar://broker-1.internal:6650"),
+                    _ => (LookupType::Connect, "pulsar://broker-2.internal:6650"),
+                };
+                let answer = lookup_answer(lookup.request_id, response, broker, true);
+                Answer::Bytes(encode(answer))
+            }
+            None => Answer::Usual,
+        })
+        .await;
+
+        let address = client(&proxy.url)
+            .await
+            .lookup_topic("topic")
+            .await
+            .unwrap();
+        assert_eq!(address.url.as_str(), proxy.url);
+        assert_eq!(address.broker_url, "broker-2.internal:6650");
+        assert!(address.proxy);
+        let connections = proxy.commands(|c| Some(c.connect.clone()?.proxy_to_broker_url));
+        let named = |broker: &str| Some(format!("{broker}.internal:6650"));
+        let expected = [(0, None), (1, named("broker-1")), (2, named("broker-2"))];
+        assert_eq!(connections, expected);
+    }
+
+    /// As `testRedirectionLimit` of the C++ client and `maxLookupRedirectsTest3` of the Java one.
+    #[tokio::test]
+    #[ignore = "the client follows redirects without a limit"]
+    async fn lookup_fails_after_too_many_redirects() {
+        let broker = FakeBroker::start(|_, command| match &command.lookup_topic {
+            Some(lookup) => Answer::Bytes(encode(lookup_answer(
+                lookup.request_id,
+                LookupType::Redirect,
+                "pulsar://broker.internal:6650",
+                true,
+            ))),
+            None => Answer::Usual,
+        })
+        .await;
+
+        let client = client(&broker.url).await;
+        let lookup = tokio::time::timeout(Duration::from_secs(10), client.lookup_topic("topic"));
+        assert!(lookup.await.expect("still following redirects").is_err());
+    }
+}

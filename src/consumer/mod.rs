@@ -1846,6 +1846,420 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
     }
 
+    /// Sends the numbers with a key each: 0, 1, 2... of `keys`, over and over.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn send_with_keys(
+        client: &Pulsar<TokioExecutor>,
+        topic: &str,
+        numbers: std::ops::Range<u32>,
+        keys: u32,
+    ) {
+        let mut producer = client.producer().with_topic(topic).build().await.unwrap();
+        for msg in numbers {
+            let receipt = producer
+                .create_message()
+                .with_content(&test_data(topic, msg))
+                .with_key(format!("key-{}", msg % keys))
+                .send_non_blocking()
+                .await
+                .unwrap();
+            receipt.await.unwrap();
+        }
+    }
+
+    /// Receives and acks messages until `expected` different ones came, and then none for a
+    /// second. Returns their numbers.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn recv_all(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+        expected: usize,
+    ) -> Vec<u32> {
+        let mut numbers = Vec::new();
+        let mut different = HashSet::new();
+        loop {
+            let complete = different.len() >= expected;
+            let wait = if complete {
+                Duration::from_secs(1)
+            } else {
+                RECOVERY_TIMEOUT
+            };
+            let Ok(msg) = recv_within(consumer, wait).await else {
+                return numbers;
+            };
+            consumer.ack(&msg).await.unwrap();
+            let number = msg.deserialize().unwrap().msg;
+            different.insert(number);
+            numbers.push(number);
+        }
+    }
+
+    /// The next message, and whether it is from the first consumer.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn recv_from_either(
+        first: &mut Consumer<TestData, TokioExecutor>,
+        second: &mut Consumer<TestData, TokioExecutor>,
+    ) -> (Message<TestData>, bool) {
+        tokio::select! {
+            msg = recv_within(first, RECOVERY_TIMEOUT) => (msg.unwrap(), true),
+            msg = recv_within(second, RECOVERY_TIMEOUT) => (msg.unwrap(), false),
+        }
+    }
+
+    /// As `testOrderingWhenAddingConsumers` and `testMessageDeliveredFromDrainingHashes` of the
+    /// Java client, for a consumer that leaves.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn key_shared_keeps_the_order_of_each_key_when_a_consumer_leaves() {
+        const KEYS: u32 = 20;
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("key_shared_order_{}", rand::random::<u32>());
+        let mut leaves = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
+        let mut stays = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
+        send_with_keys(&client, &topic, 0..3 * KEYS, KEYS).await;
+
+        let (mut unacked, mut acked) = (Vec::new(), Vec::new());
+        for _ in 0..3 * KEYS {
+            let (msg, from_leaves) = recv_from_either(&mut leaves, &mut stays).await;
+            let number = msg.deserialize().unwrap().msg;
+            if from_leaves {
+                unacked.push(number);
+            } else {
+                stays.ack(&msg).await.unwrap();
+                acked.push(number);
+            }
+        }
+        let keys = |numbers: &[u32]| HashSet::<u32>::from_iter(numbers.iter().map(|n| n % KEYS));
+        assert!(!unacked.is_empty() && !acked.is_empty(), "one has all keys");
+        assert!(
+            keys(&unacked).is_disjoint(&keys(&acked)),
+            "a key went to both consumers: {unacked:?} and {acked:?}"
+        );
+
+        // the consumer that leaves holds messages of its keys, and more of them come
+        send_with_keys(&client, &topic, 3 * KEYS..5 * KEYS, KEYS).await;
+        drop(leaves);
+        // later messages must wait for these. Pulsar 2.11.4 also needs a new message: without one
+        // it sometimes forgets to send the others again.
+        wait_for_stat(&topic, |s| Some(s["consumers"].as_array()?.len() as u64), 1).await;
+        send_with_keys(&client, &topic, 5 * KEYS..6 * KEYS, KEYS).await;
+
+        let mut received = acked;
+        let missing = 6 * KEYS as usize - received.len();
+        received.extend(recv_all(&mut stays, missing).await);
+        for key in 0..KEYS {
+            let of_key: Vec<_> = received
+                .iter()
+                .copied()
+                .filter(|n| n % KEYS == key)
+                .collect();
+            let sent: Vec<_> = (0..6).map(|round| round * KEYS + key).collect();
+            assert_eq!(of_key, sent, "messages of key {key}");
+        }
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    /// The broker sends everything again that is not acked. The client must not deliver the copies
+    /// that it holds from before, or each key goes back: 3, 4, 5, 3, 4, 5. As
+    /// `testOrderingAfterReconnects` of the Java client.
+    #[tokio::test]
+    #[ignore = "the consumer keeps its receive queue when it reconnects"]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn key_shared_keeps_the_order_of_each_key_after_a_reconnection() {
+        const KEYS: u32 = 3;
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("key_shared_reconnect_{}", rand::random::<u32>());
+        let mut consumer = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
+        send_with_keys(&client, &topic, 0..60, KEYS).await;
+        let mut received = Vec::new();
+        for _ in 0..10 {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+                .await
+                .unwrap();
+            consumer.ack(&msg).await.unwrap();
+            received.push(msg.deserialize().unwrap().msg);
+        }
+
+        // the consumer holds the other 50
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 50).await;
+        crate::test_utils::unload_topic("public", "default", &topic).await;
+        let consumers = |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+        wait_for_stat(&topic, consumers, 1).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        received.extend(recv_all(&mut consumer, 50).await);
+        for key in 0..KEYS {
+            let of_key: Vec<_> = received
+                .iter()
+                .copied()
+                .filter(|n| n % KEYS == key)
+                .collect();
+            // the same message twice in a row is allowed
+            assert!(of_key.is_sorted(), "key {key} goes back: {of_key:?}");
+            assert_eq!(HashSet::<u32>::from_iter(of_key).len(), 20, "key {key}");
+        }
+    }
+
+    /// The application never answers for one message, or it nacks it once in between. As
+    /// `testSendDLQTriggerByAckTimeOutAndNeAck` of the C++ client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_message_that_is_never_acked_goes_to_the_dead_letter_topic() {
+        let client = crate::test_utils::new_pulsar().await;
+        let case = |sub_type, batch_size, nack_second: bool| {
+            let client = client.clone();
+            async move {
+                let topic = topic_with_messages(&client, "resend_dead_letter", 3, batch_size).await;
+                let dead_letter_topic = format!("{topic}_dlq");
+                let mut dead_letters =
+                    new_consumer(&client, &dead_letter_topic, SubType::Shared, 1000, None).await;
+                let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, sub_type)
+                    .with_unacked_message_resend_delay(Some(Duration::from_secs(1)))
+                    .with_dead_letter_policy(DeadLetterPolicy {
+                        max_redeliver_count: 3,
+                        dead_letter_topic,
+                    })
+                    .build()
+                    .await
+                    .unwrap();
+
+                let mut deliveries = Vec::new();
+                loop {
+                    let (msg, delivered) = recv_from_either(&mut consumer, &mut dead_letters).await;
+                    let number = msg.deserialize().unwrap().msg;
+                    if !delivered {
+                        assert_eq!(number, 1);
+                        break;
+                    }
+                    if number != 1 {
+                        consumer.ack(&msg).await.unwrap();
+                        continue;
+                    }
+                    deliveries.push(msg.redelivery_count());
+                    if nack_second && msg.redelivery_count() == 1 {
+                        consumer.nack(&msg).await.unwrap();
+                    }
+                }
+                let case = format!("{sub_type:?}, batch {batch_size:?}, nack {nack_second}");
+                assert_eq!(deliveries, [0, 1, 2], "{case}");
+                recv_exactly(&mut dead_letters, 0).await;
+                wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+            }
+        };
+        futures::join!(
+            case(SubType::Shared, None, false),
+            case(SubType::Shared, Some(3), false),
+            case(SubType::Shared, Some(3), true),
+            case(SubType::KeyShared, None, false),
+            case(SubType::KeyShared, None, true),
+        );
+    }
+
+    /// As `testNegativeAcksWithBackoff` of the Java client. The resend delay is shorter than the
+    /// longest nack delay, and it must not bring the message back earlier.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn the_nack_delay_grows_with_each_redelivery_up_to_its_limit() {
+        let client = crate::test_utils::new_pulsar().await;
+        let case = |sub_type, batch_size| {
+            let client = client.clone();
+            async move {
+                let topic = topic_with_messages(&client, "nack_backoff", 2, batch_size).await;
+                let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, sub_type)
+                    .with_unacked_message_resend_delay(Some(Duration::from_secs(2)))
+                    .with_negative_ack_backoff(
+                        MultiplierRedeliveryBackoff::builder()
+                            .min_delay(Duration::from_millis(400))
+                            .max_delay(Duration::from_millis(2600))
+                            .multiplier(3.0)
+                            .build()
+                            .unwrap(),
+                    )
+                    .build()
+                    .await
+                    .unwrap();
+                let (_, messages) = recv_exactly(&mut consumer, 2).await;
+                consumer.ack(&messages[0]).await.unwrap();
+
+                let mut msg = messages.into_iter().nth(1).unwrap();
+                // three times as long each time, but the last two would be 3600 and 10800. The
+                // upper bounds are wide, because a busy broker adds to the delay.
+                for (count, delay) in [
+                    (1, 400..2600),
+                    (2, 1200..10800),
+                    (3, 2600..10800),
+                    (4, 2600..10800),
+                ] {
+                    let nacked = Instant::now();
+                    consumer.nack(&msg).await.unwrap();
+                    msg = recv_within(&mut consumer, RECOVERY_TIMEOUT).await.unwrap();
+                    let waited = nacked.elapsed().as_millis();
+                    assert_eq!(msg.redelivery_count(), count);
+                    assert!(
+                        delay.contains(&waited),
+                        "{sub_type:?}, batch {batch_size:?}: redelivery {count} after {waited} ms"
+                    );
+                }
+                consumer.ack(&msg).await.unwrap();
+                wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+            }
+        };
+        futures::join!(
+            case(SubType::Shared, None),
+            case(SubType::Shared, Some(2)),
+            case(SubType::KeyShared, None),
+        );
+    }
+
+    /// The application gets an error for each, and then the message after them. There are more of
+    /// them than the consumer asks for at once, so each must give its permit back.
+    #[tokio::test]
+    #[cfg(all(
+        feature = "lz4",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn messages_that_cannot_be_decompressed_do_not_stop_the_next_one() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("bad_compression_{}", rand::random::<u32>());
+        let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, SubType::Shared)
+            .with_batch_size(5)
+            .build()
+            .await
+            .unwrap();
+        let address = client.lookup_topic(&topic).await.unwrap();
+        let connection = client.manager.get_connection(&address).await.unwrap();
+        let producer_id = rand::random();
+        let producer = connection
+            .sender()
+            .create_producer(topic.clone(), producer_id, None, Default::default())
+            .await
+            .unwrap();
+        for sequence_id in 0..20 {
+            let message = producer::ProducerMessage {
+                payload: b"no lz4 block".to_vec(),
+                compression: Some(proto::CompressionType::Lz4 as i32),
+                uncompressed_size: Some(100),
+                ..Default::default()
+            };
+            let name = producer.producer_name.clone();
+            let sender = connection.sender();
+            let receipt = sender.send(producer_id, name, sequence_id, message, true);
+            receipt.await.unwrap().await.unwrap();
+        }
+        send_batch(&client, &topic, 20..21).await;
+
+        for _ in 0..20 {
+            let error = recv_within(&mut consumer, RECOVERY_TIMEOUT).await.err();
+            let error = error.expect("a message that cannot be decompressed");
+            assert!(error.contains("Decompression failed"), "{error}");
+        }
+        assert_eq!(recv_exactly(&mut consumer, 1).await.0, [20]);
+    }
+
+    /// The other clients ack such a message with `ChecksumMismatch` and go on. Ending the
+    /// connection stops everything else on it, and the broker sends the same message again. The
+    /// application can get an error for it or not.
+    #[tokio::test]
+    #[ignore = "a wrong checksum ends the connection, again and again"]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_message_with_a_wrong_checksum_does_not_end_the_connection() {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| {
+            let Some(flow) = &command.flow else {
+                return Answer::Usual;
+            };
+            let message = |entry_id| {
+                encode(crate::message::Message {
+                    command: proto::BaseCommand {
+                        r#type: proto::base_command::Type::Message as i32,
+                        message: Some(proto::CommandMessage {
+                            consumer_id: flow.consumer_id,
+                            message_id: MessageIdData {
+                                ledger_id: 1,
+                                entry_id,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    payload: Some(Payload {
+                        metadata: Default::default(),
+                        data: serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap(),
+                    }),
+                })
+            };
+            let mut damaged = message(1);
+            *damaged.last_mut().unwrap() ^= 1;
+            Answer::Bytes([damaged, message(2)].concat())
+        })
+        .await;
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = consumer_with(&client, "topic", "sub", SubType::Shared).await;
+
+        let next = async {
+            loop {
+                if let Some(Ok(msg)) = consumer.next().await {
+                    break msg.deserialize().unwrap().msg;
+                }
+            }
+        };
+        let next = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, next).await;
+        assert_eq!(next.expect("no message after the damaged one"), 2);
+        assert_eq!(broker.commands(|c| c.connect.clone()).len(), 1);
+        let acks = || {
+            broker.commands(|c| {
+                let ack = c.ack.clone()?;
+                Some((ack.message_id[0].entry_id, ack.validation_error))
+            })
+        };
+        let deadline = Instant::now() + DEFAULT_RECV_TIMEOUT;
+        while acks().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mismatch = proto::command_ack::ValidationError::ChecksumMismatch as i32;
+        assert_eq!(acks(), [(0, (1, Some(mismatch)))]);
+    }
+
     /// A compacted topic with a batch of which messages 1, 2 and 3 are left, and a batch with
     /// messages 5 and 6.
     #[cfg(any(

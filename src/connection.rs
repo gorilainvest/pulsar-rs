@@ -2387,6 +2387,131 @@ mod tests {
         }
     }
 
+    /// Gives another token to each connection, and for the first `hanging` calls none at all.
+    struct NewTokens {
+        calls: usize,
+        hanging: usize,
+    }
+
+    #[async_trait]
+    impl Authentication for NewTokens {
+        fn auth_method_name(&self) -> String {
+            "token".to_string()
+        }
+        async fn initialize(&mut self) -> Result<(), AuthenticationError> {
+            Ok(())
+        }
+        async fn auth_data(&mut self) -> Result<Vec<u8>, AuthenticationError> {
+            self.calls += 1;
+            if self.calls <= self.hanging {
+                futures::future::pending::<()>().await;
+            }
+            Ok(format!("token {}", self.calls).into_bytes())
+        }
+    }
+
+    fn token_of(command: &BaseCommand) -> Option<String> {
+        let connect = command.connect.as_ref()?;
+        Some(String::from_utf8(connect.auth_data.clone()?).unwrap())
+    }
+
+    /// A broker closes the connection when its token expires. A consumer and a producer go on with
+    /// a new token, as `testTokenExpirationProduceConsumer` of the Java client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_and_a_producer_outlive_an_expired_token() {
+        use crate::{
+            test_utils::{Answer, FakeBroker},
+            Consumer, Pulsar,
+        };
+
+        // the token of the first connection expires at the first message
+        let broker = FakeBroker::start(|connection, command| match &command.send {
+            Some(_) if connection == 0 => Answer::CloseConnection,
+            _ => Answer::Usual,
+        })
+        .await;
+        let tokens = NewTokens {
+            calls: 0,
+            hanging: 0,
+        };
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_auth_provider(Box::new(tokens))
+            .build()
+            .await
+            .unwrap();
+        let _consumer: Consumer<Vec<u8>, _> = client
+            .consumer()
+            .with_topic("topic")
+            .with_subscription("sub")
+            .build()
+            .await
+            .unwrap();
+        let mut producer = client.producer().with_topic("topic").build().await.unwrap();
+
+        let sent = async {
+            // the producer sends the message again on the new connection
+            let receipt = producer.send_non_blocking("message").await.unwrap();
+            receipt.await.unwrap();
+            while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(15), sent)
+            .await
+            .expect("no consumer or producer on a new connection");
+        let tokens = broker.commands(token_of);
+        let different: std::collections::HashSet<_> = tokens.iter().map(|(_, t)| t).collect();
+        assert_eq!(
+            different.len(),
+            tokens.len(),
+            "a token came twice: {tokens:?}"
+        );
+    }
+
+    /// The provider of the token hangs once. That costs one attempt, not the client. As
+    /// `asyncConnectCredentialTimeoutFailsConnectionInsteadOfHanging` of the Java client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_login_that_hangs_only_fails_its_connection_attempt() {
+        let broker = crate::test_utils::FakeBroker::start(|_, _| crate::test_utils::Answer::Usual);
+        let broker = broker.await;
+        let tokens = NewTokens {
+            calls: 0,
+            hanging: 1,
+        };
+        let build = crate::Pulsar::builder(&broker.url, TokioExecutor)
+            .with_auth_provider(Box::new(tokens))
+            .with_connection_retry_options(crate::ConnectionRetryOptions {
+                connection_timeout: Duration::from_secs(1),
+                ..Default::default()
+            })
+            .build();
+        let built = tokio::time::timeout(Duration::from_secs(15), build).await;
+        built.expect("still waiting for the token").unwrap();
+        assert_eq!(broker.commands(token_of), [(1, "token 2".to_string())]);
+    }
+
+    /// Without this flag the broker does not ask for a new token when the old one expires, and
+    /// closes the connection. As `testOAuth2TokenRefreshedWithoutReconnect` of the Java client.
+    /// With the flag, the answer to the broker needs a time limit too: it holds the lock that each
+    /// new connection needs for its login.
+    #[test]
+    #[ignore = "the client does not announce it, so every expired token closes the connection"]
+    fn the_client_announces_that_it_can_refresh_its_token() {
+        let connect = super::messages::connect(None, None).command.connect;
+        let flags = connect.unwrap().feature_flags.unwrap_or_default();
+        assert_eq!(flags.supports_auth_refresh, Some(true));
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
