@@ -2238,7 +2238,7 @@ mod tests {
 
         let next = async {
             loop {
-                if let Some(Ok(msg)) = consumer.next().await {
+                if let Ok(msg) = consumer.next().await.expect("the consumer stopped") {
                     break msg.deserialize().unwrap().msg;
                 }
             }
