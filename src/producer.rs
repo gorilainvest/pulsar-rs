@@ -2116,6 +2116,37 @@ pub(crate) mod tests {
         panic!("{producers} producers after the dropped creations, expected 1");
     }
 
+    /// The broker already answered that the producer waits, so only the guard can close it.
+    #[tokio::test]
+    async fn dropped_wait_for_exclusive_access_does_not_take_the_topic() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("producer_dropped_wait_{}", rand::random::<u32>());
+        let producer = |access_mode: proto::ProducerAccessMode| {
+            let options = ProducerOptions {
+                access_mode: Some(access_mode as i32),
+                ..Default::default()
+            };
+            pulsar
+                .producer()
+                .with_topic(&topic)
+                .with_options(options)
+                .build()
+        };
+        let owner = producer(proto::ProducerAccessMode::Exclusive)
+            .await
+            .unwrap();
+        let waiting = producer(proto::ProducerAccessMode::WaitForExclusive);
+        let waiting = tokio::time::timeout(Duration::from_millis(500), waiting).await;
+        assert!(waiting.is_err(), "the producer did not wait");
+
+        drop(owner);
+        let next = producer(proto::ProducerAccessMode::WaitForExclusive);
+        tokio::time::timeout(Duration::from_secs(10), next)
+            .await
+            .expect("the dropped producer has the topic")
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn producer_resends_pending_messages_after_topic_unload() {
         use crate::{consumer::Consumer, OperationRetryOptions};
