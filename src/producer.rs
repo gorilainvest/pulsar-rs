@@ -415,6 +415,11 @@ impl<Exe: Executor> Producer<Exe> {
     /// # }
     /// ```
     ///
+    /// A message above the size limit of the broker is not sent, and fails with
+    /// [`crate::error::ConnectionError::MessageTooLarge`]. This function returns the error, but in a
+    /// batch the returned future has it, inside [`ProducerError::Batch`]. The future also has the
+    /// error if the message becomes too large after a reconnection to a broker with a lower limit.
+    ///
     /// Usage:
     ///
     /// ```rust,no_run
@@ -2089,6 +2094,149 @@ pub(crate) mod tests {
                 Err(e) => panic!("failed to send {}: {}", i, e),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn message_above_the_limit_of_the_broker_is_refused() {
+        let is_too_large = |error: &Error| {
+            matches!(
+                error,
+                Error::Producer(ProducerError::Connection(
+                    ConnectionError::MessageTooLarge { .. }
+                ))
+            )
+        };
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("producer_too_large_{}", rand::random::<u32>());
+        let mut producer = pulsar.producer().with_topic(&topic).build().await.unwrap();
+
+        let payload = 6_000_000;
+        let refused = producer.send_non_blocking("x".repeat(payload)).await.err();
+        let Some(Error::Producer(ProducerError::Connection(ConnectionError::MessageTooLarge {
+            size,
+            max_message_size,
+        }))) = refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert!(size > payload, "the metadata counts too");
+
+        // the broker takes the largest message that the client lets through
+        let largest = max_message_size as usize - (size - payload);
+        let refused = producer.send_non_blocking("x".repeat(largest + 1)).await;
+        assert!(refused.is_err_and(|e| is_too_large(&e)));
+        let receipt = producer.send_non_blocking("x".repeat(largest)).await;
+        receipt.unwrap().await.unwrap();
+
+        // the limit counts for the whole batch
+        let mut producer = pulsar
+            .producer()
+            .with_topic(&topic)
+            .with_options(ProducerOptions {
+                batch_size: Some(2),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut receipts = Vec::new();
+        for payload in [1, payload, 1, 1] {
+            receipts.push(producer.send_non_blocking("x".repeat(payload)).await);
+        }
+        let mut refused = Vec::new();
+        for receipt in receipts {
+            refused.push(match receipt.unwrap().await {
+                Err(Error::Producer(ProducerError::Batch(e))) if is_too_large(&e) => true,
+                receipt => receipt.map(|_| false).unwrap(),
+            });
+        }
+        assert_eq!(refused, [true, true, false, false]);
+    }
+
+    /// A broker with a lower limit refuses a message that waits for its receipt when the client sends
+    /// it again. The messages after it still have to go.
+    #[tokio::test]
+    async fn resend_above_a_lower_limit_does_not_stop_the_messages_after_it() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+        use futures::{SinkExt, StreamExt};
+        use tokio_util::codec::Framed;
+
+        use crate::message::Codec;
+
+        // between the client and the broker: it cuts the connection at the third message, and
+        // announces a lower limit after that
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("pulsar://{}", listener.local_addr().unwrap());
+        let proxy_url = url.clone();
+        let cut = Arc::new(AtomicBool::new(false));
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (url, cut) = (proxy_url.clone(), cut.clone());
+                tokio::spawn(async move {
+                    let broker = tokio::net::TcpStream::connect("127.0.0.1:6650")
+                        .await
+                        .unwrap();
+                    let mut client = Framed::new(client, Codec);
+                    let mut broker = Framed::new(broker, Codec);
+                    loop {
+                        tokio::select! {
+                            Some(Ok(message)) = client.next() => {
+                                if !cut.load(SeqCst) {
+                                    if let Some(send) = &message.command.send {
+                                        if send.sequence_id == 2 {
+                                            cut.store(true, SeqCst);
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                }
+                                broker.send(message).await.unwrap();
+                            }
+                            Some(Ok(mut message)) = broker.next() => {
+                                if let Some(connected) = &mut message.command.connected {
+                                    let limit = if cut.load(SeqCst) { 1000 } else { 5000 };
+                                    connected.max_message_size = Some(limit);
+                                }
+                                if let Some(lookup) = &mut message.command.lookup_topic_response {
+                                    lookup.broker_service_url = Some(url.clone());
+                                }
+                                if client.send(message).await.is_err() {
+                                    break;
+                                }
+                            }
+                            else => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let pulsar = Pulsar::builder(url, TokioExecutor).build().await.unwrap();
+        let topic = format!("producer_lower_limit_{}", rand::random::<u32>());
+        let mut producer = pulsar.producer().with_topic(topic).build().await.unwrap();
+        let mut receipts = Vec::new();
+        for size in [10, 2000, 10] {
+            receipts.push(producer.send_non_blocking("x".repeat(size)).await.unwrap());
+        }
+        let results = tokio::time::timeout(Duration::from_secs(10), future::join_all(receipts))
+            .await
+            .expect("a message got no result");
+        assert!(results[0].is_ok(), "{:?}", results[0]);
+        assert!(
+            matches!(
+                results[1],
+                Err(Error::Producer(ProducerError::Connection(
+                    ConnectionError::MessageTooLarge {
+                        max_message_size: 1000,
+                        ..
+                    }
+                )))
+            ),
+            "{:?}",
+            results[1]
+        );
+        assert!(results[2].is_ok(), "{:?}", results[2]);
     }
 
     #[tokio::test]

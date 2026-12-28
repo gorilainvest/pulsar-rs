@@ -98,6 +98,17 @@ pub enum ConnectionError {
     Encoding(String),
     SocketAddr(String),
     UnexpectedResponse(String),
+    /// The client did not send the message, because it is above the limit of the broker. If a batch
+    /// is too large, all its messages fail.
+    ///
+    /// After a reconnection, the client sends the unconfirmed messages again. If the new broker has a
+    /// lower limit, they can fail with this error although the topic already has them.
+    MessageTooLarge {
+        /// of the metadata and the payload, after compression
+        size: usize,
+        /// the limit that the broker announced
+        max_message_size: u32,
+    },
     #[cfg(any(feature = "tokio-runtime", feature = "async-std-runtime"))]
     Tls(native_tls::Error),
     #[cfg(all(
@@ -229,6 +240,13 @@ impl fmt::Display for ConnectionError {
             ConnectionError::UnexpectedResponse(e) => {
                 write!(f, "Unexpected response from pulsar: {e}")
             }
+            ConnectionError::MessageTooLarge {
+                size,
+                max_message_size,
+            } => write!(
+                f,
+                "The message has {size} bytes, and the limit of the broker is {max_message_size}"
+            ),
             ConnectionError::NotFound => write!(f, "error looking up URL"),
             ConnectionError::Canceled => write!(f, "canceled request"),
             ConnectionError::Shutdown => write!(f, "The connection was shut down"),
