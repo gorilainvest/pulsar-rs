@@ -1103,14 +1103,22 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         let mut dead_lettered = false;
         let mut dead_letter_failure = None;
         let payloads = if payload.metadata.num_messages_in_batch.is_some() {
-            let mut payloads: Vec<_> =
-                BatchedMessageIterator::new(message.message_id, payload)?.collect();
+            let messages = BatchedMessageIterator::new(message.message_id, payload)?;
+            let compacted_out = messages.compacted_out();
+            let mut payloads: Vec<_> = messages.collect();
             // all messages of a non-persistent topic have the same id, and the broker sends each
             // one only once
             if !self.topic.starts_with("non-persistent://") {
-                self.batch_acks.delivered(&entry_id);
-                // the broker sends the whole batch again for one message, but some can be done
+                self.batch_acks
+                    .delivered(&entry_id, generation, &compacted_out);
+                // the broker sends the whole batch again for one message, but some can be done, and
+                // the application never gets the ones that compaction removed
                 payloads.retain(|(message_id, _)| !self.batch_acks.is_acked(message_id));
+                if payloads.is_empty() {
+                    // nothing is left for the application, so no ack of a message will follow
+                    self.ack(entry_id, None, false).await;
+                    return Ok(());
+                }
             }
             payloads
         } else {
@@ -1633,6 +1641,30 @@ mod tests {
         }
     }
 
+    /// A batch of three, but compaction removed the first message.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn batch_without_its_first_message(entry_id: u64) -> RawMessage {
+        let mut data = Vec::new();
+        for compacted_out in [true, false, false] {
+            let metadata = proto::SingleMessageMetadata {
+                compacted_out: Some(compacted_out),
+                ..Default::default()
+            };
+            crate::message::BatchedMessage {
+                metadata,
+                payload: vec![],
+            }
+            .serialize(&mut data);
+        }
+        let mut batch = batch_of_three(entry_id);
+        batch.payload.as_mut().unwrap().data = data;
+        batch
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
@@ -1683,26 +1715,32 @@ mod tests {
         feature = "tokio-rustls-runtime-ring"
     ))]
     async fn acks_for_a_kept_batch_do_not_hide_messages_that_come_again() {
-        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
-        engine.topic = format!("reader_kept_{}", rand::random::<u32>());
-        engine.options.durable = Some(false);
-        engine.received.push_back(batch_of_three(1));
-        engine.received.push_back(batch_of_three(2));
-        for _ in 0..2 {
-            engine.reconnect().await.unwrap();
-            engine.received.push_back(batch_of_three(2));
-        }
+        for messages in [3, 2] {
+            let batch = |entry_id| match messages {
+                3 => batch_of_three(entry_id),
+                _ => batch_without_its_first_message(entry_id),
+            };
+            let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+            engine.topic = format!("reader_kept_{}", rand::random::<u32>());
+            engine.options.durable = Some(false);
+            engine.received.push_back(batch(1));
+            engine.received.push_back(batch(2));
+            for _ in 0..2 {
+                engine.reconnect().await.unwrap();
+                engine.received.push_back(batch(2));
+            }
 
-        let mut generations = Vec::new();
-        while let Some(message) = engine.received.pop_front() {
-            engine.process_message(message).await.unwrap();
-            let delivered: Vec<_> = engine.deliveries.drain(..).map(Result::unwrap).collect();
-            assert_eq!(delivered.len(), 3, "after {generations:?}");
-            let (first, _, _, generation) = delivered[0].clone();
-            engine.ack(first, Some(generation), false).await;
-            generations.push(generation);
+            let mut generations = Vec::new();
+            while let Some(message) = engine.received.pop_front() {
+                engine.process_message(message).await.unwrap();
+                let delivered: Vec<_> = engine.deliveries.drain(..).map(Result::unwrap).collect();
+                assert_eq!(delivered.len(), messages, "after {generations:?}");
+                let (first, _, _, generation) = delivered[0].clone();
+                engine.ack(first, Some(generation), false).await;
+                generations.push(generation);
+            }
+            assert_eq!(generations, [1, 1, 1, 2]);
         }
-        assert_eq!(generations, [1, 1, 1, 2]);
     }
 
     /// A message of the batch in entry 2 of ledger 1.
@@ -1804,6 +1842,44 @@ mod tests {
         engine.handle_negative_ack(message(1), None).await;
         engine.ack(message_id(1, 2, Some(0)), None, false).await;
         assert!(!engine.is_nacked(&message(1)));
+    }
+
+    /// The application nacks a whole batch, and still acks all messages that it has of it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_batch_without_messages_for_the_application_is_acked() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+
+        engine
+            .process_message(batch_without_its_first_message(2))
+            .await
+            .unwrap();
+        let delivered: Vec<_> = engine
+            .deliveries
+            .drain(..)
+            .map(|res| res.unwrap().0)
+            .collect();
+        let indexes: Vec<_> = delivered.iter().map(|id| id.batch_index).collect();
+        assert_eq!(indexes, [Some(1), Some(2)]);
+        engine
+            .handle_negative_ack(message_id(1, 2, None), None)
+            .await;
+        for id in &delivered {
+            engine.ack(id.clone(), None, false).await;
+        }
+        assert!(engine.is_nacked(&delivered[0]));
+
+        engine
+            .process_message(batch_without_its_first_message(2))
+            .await
+            .unwrap();
+        assert!(engine.deliveries.is_empty());
+        assert!(!engine.batch_acks.is_partly_acked(&delivered[0]));
+        assert!(!engine.is_nacked(&delivered[0]));
     }
 
     /// The application takes a batch, nacks a message of it and then acks the same message.
