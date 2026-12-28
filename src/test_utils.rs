@@ -166,7 +166,8 @@ impl FakeBroker {
         };
         let answer = std::sync::Arc::new(answer);
         tokio::spawn(async move {
-            for number in 0.. {
+            let mut number = 0;
+            loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (answer, commands, url) = (answer.clone(), commands.clone(), url.clone());
                 tokio::spawn(async move {
@@ -187,6 +188,7 @@ impl FakeBroker {
                         }
                     }
                 });
+                number += 1;
             }
         });
         broker
