@@ -161,7 +161,16 @@ impl NegativeAckTracker {
         redelivery_count: Option<u32>,
         now: Instant,
     ) -> NegativeAckSchedule {
-        let delay = self.select_delay(redelivery_count);
+        self.schedule_after(message_id, self.select_delay(redelivery_count), now)
+    }
+
+    /// Like [`Self::schedule`], with a delay that the caller chooses.
+    pub(crate) fn schedule_after(
+        &mut self,
+        message_id: MessageIdData,
+        delay: Duration,
+        now: Instant,
+    ) -> NegativeAckSchedule {
         let key = NormalizedMessageId::from_message_id(&message_id);
         let incoming_scope = PendingBatchScope::from_message_id(&message_id);
 
