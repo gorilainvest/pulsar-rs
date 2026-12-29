@@ -128,6 +128,8 @@ pub(crate) enum Answer {
     /// These bytes, and nothing if there are none.
     Bytes(Vec<u8>),
     CloseConnection,
+    /// Reads nothing more, but the connection stays open.
+    StopReading,
 }
 
 /// A broker on a free local port, for what a real one does not do on request.
@@ -180,6 +182,7 @@ impl FakeBroker {
                             }
                             Answer::Bytes(bytes) => Some(bytes),
                             Answer::CloseConnection => None,
+                            Answer::StopReading => std::future::pending().await,
                         };
                         commands.lock().unwrap().push((number, command));
                         let Some(bytes) = bytes else { break };

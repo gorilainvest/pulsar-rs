@@ -2605,4 +2605,54 @@ mod tests {
             _ => panic!("Unexpected message"),
         };
     }
+
+    /// The client trusts a certificate for `localhost`. As
+    /// `testTlsSyncProducerAndConsumerWithInvalidBrokerHost` of the Java client.
+    #[tokio::test]
+    #[cfg(feature = "tokio-runtime")]
+    async fn the_certificate_of_the_broker_is_verified() {
+        let own = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let (certificate, key) = (own.cert.pem(), own.signing_key.serialize_pem());
+        let identity = native_tls::Identity::from_pkcs8(certificate.as_bytes(), key.as_bytes());
+        let acceptor = native_tls::TlsAcceptor::new(identity.unwrap()).unwrap();
+        let acceptor = tokio_native_tls::TlsAcceptor::from(acceptor);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    continue; // the client refused the certificate
+                };
+                let mut stream = tokio_util::codec::Framed::new(stream, Codec);
+                let command = BaseCommand {
+                    connected: Some(CommandConnected::default()),
+                    ..Default::default()
+                };
+                let payload = None;
+                let _ = stream.send(Message { command, payload }).await;
+                open.push(stream);
+            }
+        });
+
+        let connects = |host, trusted, verify_host| {
+            let mut builder =
+                crate::Pulsar::builder(format!("pulsar+ssl://{host}:{port}"), TokioExecutor)
+                    .with_tls_hostname_verification_enabled(verify_host)
+                    .with_connection_retry_options(crate::ConnectionRetryOptions {
+                        max_retries: 0,
+                        ..Default::default()
+                    });
+            if trusted {
+                builder = builder.with_certificate_chain(certificate.clone().into());
+            }
+            async move { builder.build().await.is_ok() }
+        };
+        assert!(connects("localhost", true, true).await);
+        assert!(!connects("localhost", false, true).await, "unknown issuer");
+        assert!(!connects("127.0.0.1", true, true).await, "other host");
+        // without the check of the host, the issuer still counts
+        assert!(connects("127.0.0.1", true, false).await);
+        assert!(!connects("127.0.0.1", false, false).await, "unknown issuer");
+    }
 }
