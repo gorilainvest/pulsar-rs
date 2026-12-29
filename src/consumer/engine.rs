@@ -1588,6 +1588,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             } {
                 self.handle_ack_opt(Some(request)).await;
             }
+            // the broker sends these messages again, and each one gets a new delay when the
+            // application receives it
+            self.unacked_messages.clear();
         }
         self.batch_acks.reconnected();
         // the kept messages use a part of the window, or each reconnection of a paused application

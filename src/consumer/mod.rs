@@ -4854,6 +4854,64 @@ mod tests {
         (consumer, broker)
     }
 
+    /// The new subscription gets the unacked messages again. If the delay from before the
+    /// reconnection went on, they would come a third time.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn the_resend_delay_starts_again_after_a_reconnection() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| match &command.flow {
+            Some(flow) => Answer::Bytes(entry_on_the_wire(flow.consumer_id, 0, None)),
+            None if command.redeliver_unacknowledged_messages.is_some() => Answer::Bytes(vec![]),
+            None => Answer::Usual,
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topic("topic")
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Shared)
+            .with_unacked_message_resend_delay(Some(Duration::from_secs(1)))
+            .build()
+            .await
+            .unwrap();
+        let resends = |connection| {
+            let resends = broker.commands(|c| c.redeliver_unacknowledged_messages.clone());
+            resends
+                .iter()
+                .filter(|(number, _)| *number == connection)
+                .count()
+        };
+
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        connection.sender().simulate_writer_failure();
+        // the application does not take the message of the new subscription for a while
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(reconnections(&broker), 1);
+        assert_eq!(resends(1), 0);
+
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        let resend = async {
+            while resends(1) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let resend = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, resend).await;
+        resend.expect("no resend of a message without an ack");
+    }
+
     /// The connections that the broker got, without the first one.
     #[cfg(any(
         feature = "tokio-runtime",
