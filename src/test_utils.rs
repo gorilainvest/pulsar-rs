@@ -114,3 +114,227 @@ pub(crate) async fn compact_topic(topic_name: &str) {
     }
     panic!("the compaction is not done after 10 s: {last}");
 }
+
+/// What a [`FakeBroker`] does with a command.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+pub(crate) enum Answer {
+    /// The answer that lets a client go on, for example `Connected` or `Success`.
+    Usual,
+    /// These bytes, and nothing if there are none.
+    Bytes(Vec<u8>),
+    CloseConnection,
+}
+
+/// A broker on a free local port, for what a real one does not do on request.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+pub(crate) struct FakeBroker {
+    pub(crate) url: String,
+    /// The commands that it got, each with the number of its connection.
+    commands: std::sync::Arc<std::sync::Mutex<Vec<(usize, crate::message::BaseCommand)>>>,
+}
+
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+impl FakeBroker {
+    /// `answer` gets the number of the connection, from 0, and the command.
+    pub(crate) async fn start(
+        answer: impl Fn(usize, &crate::message::BaseCommand) -> Answer + Send + Sync + 'static,
+    ) -> Self {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("pulsar://{}", listener.local_addr().unwrap());
+        let commands = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let broker = FakeBroker {
+            url: url.clone(),
+            commands: commands.clone(),
+        };
+        let answer = std::sync::Arc::new(answer);
+        tokio::spawn(async move {
+            let mut number = 0;
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (answer, commands, url) = (answer.clone(), commands.clone(), url.clone());
+                tokio::spawn(async move {
+                    let mut framed = tokio_util::codec::Framed::new(stream, crate::message::Codec);
+                    while let Some(Ok(request)) = framed.next().await {
+                        let command = request.command;
+                        let bytes = match answer(number, &command) {
+                            Answer::Usual => {
+                                Some(usual_answer(&command, &url).map_or(vec![], encode))
+                            }
+                            Answer::Bytes(bytes) => Some(bytes),
+                            Answer::CloseConnection => None,
+                        };
+                        commands.lock().unwrap().push((number, command));
+                        let Some(bytes) = bytes else { break };
+                        if framed.get_mut().write_all(&bytes).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                number += 1;
+            }
+        });
+        broker
+    }
+
+    /// What `select` returns for the commands so far, with the number of their connection.
+    pub(crate) fn commands<T>(
+        &self,
+        select: impl Fn(&crate::message::BaseCommand) -> Option<T>,
+    ) -> Vec<(usize, T)> {
+        let commands = self.commands.lock().unwrap();
+        commands
+            .iter()
+            .filter_map(|(number, command)| Some((*number, select(command)?)))
+            .collect()
+    }
+}
+
+/// The bytes of a message on the wire.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+pub(crate) fn encode(message: crate::message::Message) -> Vec<u8> {
+    use tokio_util::codec::Encoder;
+
+    let mut bytes = Default::default();
+    crate::message::Codec.encode(message, &mut bytes).unwrap();
+    bytes.to_vec()
+}
+
+/// An answer to a lookup.
+#[cfg(test)]
+pub(crate) fn lookup_answer(
+    request_id: u64,
+    response: crate::proto::command_lookup_topic_response::LookupType,
+    broker_url: &str,
+    through_proxy: bool,
+) -> crate::message::Message {
+    use crate::proto::{base_command::Type, BaseCommand, CommandLookupTopicResponse};
+
+    crate::message::Message {
+        command: BaseCommand {
+            r#type: Type::LookupResponse as i32,
+            lookup_topic_response: Some(CommandLookupTopicResponse {
+                request_id,
+                response: Some(response as i32),
+                broker_service_url: Some(broker_url.to_owned()),
+                authoritative: Some(true),
+                proxy_through_service_url: Some(through_proxy),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        payload: None,
+    }
+}
+
+/// `None` for a command that gets no answer. Panics for a request that is not here, or a test would
+/// wait for the operation timeout.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+fn usual_answer(
+    command: &crate::message::BaseCommand,
+    url: &str,
+) -> Option<crate::message::Message> {
+    use crate::proto::{
+        base_command::Type, command_lookup_topic_response::LookupType, BaseCommand,
+        CommandConnected, CommandPartitionedTopicMetadataResponse, CommandProducerSuccess,
+        CommandSendReceipt, CommandSuccess,
+    };
+
+    let answer = if command.connect.is_some() {
+        BaseCommand {
+            r#type: Type::Connected as i32,
+            connected: Some(CommandConnected {
+                protocol_version: Some(21),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else if let Some(request) = &command.partition_metadata {
+        BaseCommand {
+            r#type: Type::PartitionedMetadataResponse as i32,
+            partition_metadata_response: Some(CommandPartitionedTopicMetadataResponse {
+                request_id: request.request_id,
+                partitions: Some(0),
+                response: Some(0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else if let Some(request) = &command.lookup_topic {
+        return Some(lookup_answer(
+            request.request_id,
+            LookupType::Connect,
+            url,
+            false,
+        ));
+    } else if let Some(request) = &command.producer {
+        BaseCommand {
+            r#type: Type::ProducerSuccess as i32,
+            producer_success: Some(CommandProducerSuccess {
+                request_id: request.request_id,
+                producer_name: "producer".to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else if let Some(send) = &command.send {
+        BaseCommand {
+            r#type: Type::SendReceipt as i32,
+            send_receipt: Some(CommandSendReceipt {
+                producer_id: send.producer_id,
+                sequence_id: send.sequence_id,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    } else if command.ping.is_some() {
+        return Some(crate::connection::messages::pong());
+    } else if command.flow.is_some() || command.ack.is_some() || command.pong.is_some() {
+        return None;
+    } else {
+        let subscribe = command.subscribe.as_ref().map(|r| r.request_id);
+        let close_consumer = command.close_consumer.as_ref().map(|r| r.request_id);
+        let close_producer = command.close_producer.as_ref().map(|r| r.request_id);
+        let request_id = subscribe.or(close_consumer).or(close_producer);
+        BaseCommand {
+            r#type: Type::Success as i32,
+            success: Some(CommandSuccess {
+                request_id: request_id
+                    .unwrap_or_else(|| panic!("FakeBroker has no answer to {command:?}")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    };
+    Some(crate::message::Message {
+        command: answer,
+        payload: None,
+    })
+}

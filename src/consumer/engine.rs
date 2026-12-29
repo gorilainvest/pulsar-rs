@@ -1862,6 +1862,61 @@ mod tests {
         assert!(!engine.is_nacked(&message(1)));
     }
 
+    /// The bytes come from `pulsar-perf` of Pulsar 2.11.4, which uses the Java client. A round trip
+    /// through this client proves nothing about the format, for example whether the size goes first.
+    /// As `TestJavaCompatibility` of the Go client.
+    #[tokio::test]
+    #[cfg(all(
+        feature = "lz4",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn reads_what_the_java_client_compressed_with_lz4() {
+        const SINGLE: &str = "f2097b226f70223a2263222c227461626c65223a22746573745f0d00f0212c22\
+            6166746572223a7b226964223a312c2276616c7565223a2231302e3030227d2c226265666f7265223a6e\
+            756c6c7d";
+        const BATCH: &str = "f21600000009120130184e3000401b7b226f70223a2275222c227461626c6522\
+            3a22746573745f0d00f8212c226166746572223a7b226964223a322c2276616c7565223a2232302e3030\
+            227d2c226265666f7265223a6e756c6c7d5b00131c5b001f635b001216315b001f315b000e131d5b001f\
+            645b000c466e756c6ca20002c400163369008033302e3030227d7d";
+        const CREATED: &str =
+            r#"{"op":"c","table":"test_table","after":{"id":1,"value":"10.00"},"before":null}"#;
+        const UPDATED: &str =
+            r#"{"op":"u","table":"test_table","after":{"id":2,"value":"20.00"},"before":null}"#;
+        const DELETED: &str =
+            r#"{"op":"d","table":"test_table","after":null,"before":{"id":3,"value":"30.00"}}"#;
+
+        for (hex, size, batch, expected) in [
+            (SINGLE, 78, None, &[CREATED][..]),
+            (BATCH, 273, Some(3), &[UPDATED, CREATED, DELETED]),
+        ] {
+            let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+            let mut message = batch_of_three(1);
+            message.payload = Some(Payload {
+                metadata: proto::MessageMetadata {
+                    compression: Some(proto::CompressionType::Lz4 as i32),
+                    uncompressed_size: Some(size),
+                    num_messages_in_batch: batch,
+                    ..Default::default()
+                },
+                data: (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect(),
+            });
+
+            engine.process_message(message).await.unwrap();
+            let received = engine.deliveries.drain(..).map(|delivery| {
+                let (_, payload, _, _) = delivery.unwrap();
+                String::from_utf8(payload.data).unwrap()
+            });
+            assert_eq!(received.collect::<Vec<_>>(), expected);
+        }
+    }
+
     /// The application nacks a whole batch, and still acks all messages that it has of it.
     #[tokio::test]
     #[cfg(any(

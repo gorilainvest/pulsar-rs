@@ -716,4 +716,96 @@ mod dropped_connection_tests {
         drop(attempt);
         assert!(waiting.await.is_valid());
     }
+
+    /// Calls `get_connection` from several tasks at once, and returns how many connections they got.
+    async fn connections_of_tasks(
+        manager: &Arc<ConnectionManager<TokioExecutor>>,
+        broker: &BrokerAddress,
+        tasks: usize,
+    ) -> usize {
+        let calls = (0..tasks).map(|_| get_connection(manager, broker));
+        let ids = futures::future::join_all(calls).await;
+        ids.iter()
+            .map(|conn| conn.id())
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    }
+
+    #[tokio::test]
+    #[ignore = "each task opens its own connection after the old one died"]
+    async fn tasks_share_the_connection_that_replaces_a_dead_one() {
+        let manager = new_pulsar().await.manager;
+        let broker = new_broker_address();
+
+        let conn = get_connection(&manager, &broker).await;
+        conn.sender().simulate_writer_failure();
+        assert!(!conn.is_valid());
+
+        assert_eq!(connections_of_tasks(&manager, &broker, 20).await, 1);
+    }
+
+    /// On several threads, so that the waiting tasks really look again at the same time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    #[ignore = "several waiting tasks take over the attempt"]
+    async fn one_waiting_task_takes_over_a_dropped_connection_attempt() {
+        let manager = new_pulsar().await.manager;
+
+        for round in 0..200 {
+            let broker = new_broker_address();
+            let mut attempt = Box::pin(manager.get_connection(&broker));
+            assert!(futures::poll!(attempt.as_mut()).is_pending());
+            let tasks: Vec<_> = (0..16)
+                .map(|_| {
+                    let (manager, broker) = (manager.clone(), broker.clone());
+                    tokio::spawn(async move { get_connection(&manager, &broker).await.id() })
+                })
+                .collect();
+            // every task waits for the attempt
+            loop {
+                match lock(&manager.connections).get(&broker) {
+                    Some(ConnectionStatus::Connecting(waiting)) if waiting.len() == 16 => break,
+                    _ => {}
+                }
+                tokio::time::sleep(Duration::from_micros(50)).await;
+            }
+
+            drop(attempt);
+            let mut ids = std::collections::HashSet::new();
+            for task in tasks {
+                ids.insert(task.await.unwrap());
+            }
+            assert_eq!(ids.len(), 1, "connections opened in round {round}");
+            // or the manager keeps 200 sockets open
+            lock(&manager.connections).remove(&broker);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "the waiting tasks get `Canceled` instead of the reason"]
+    async fn waiting_task_gets_the_error_of_the_connection_attempt() {
+        let mut manager = (*new_pulsar().await.manager).clone();
+        manager.connection_retry_options.max_retries = 0;
+        // a port that refuses connections: it was free a moment ago
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let broker = BrokerAddress {
+            url: Url::parse(&format!("pulsar://127.0.0.1:{port}")).unwrap(),
+            ..new_broker_address()
+        };
+
+        let (first, waiting) = futures::join!(
+            manager.get_connection(&broker),
+            manager.get_connection(&broker)
+        );
+        for result in [first, waiting] {
+            match result.map(|conn| conn.id()) {
+                Err(ConnectionError::Io(e)) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused)
+                }
+                other => panic!("expected a refused connection, got {other:?}"),
+            }
+        }
+    }
 }
