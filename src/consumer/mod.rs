@@ -2069,6 +2069,94 @@ mod tests {
         futures::join!(case(SubType::KeyShared), case(SubType::Exclusive));
     }
 
+    /// The application goes on with the messages that it holds while no broker has the topic. Once
+    /// one has it, they come again, so the application gets nothing until the new subscription.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn held_messages_come_until_a_broker_has_the_topic_again() {
+        use crate::test_utils::{encode, lookup_answer, Answer, FakeBroker};
+        use proto::command_lookup_topic_response::LookupType;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let has_topic = std::sync::Arc::new(AtomicBool::new(true));
+        let lookups_work = has_topic.clone();
+        let broker = FakeBroker::start(move |connection, command| {
+            if let Some(lookup) = &command.lookup_topic {
+                if !lookups_work.load(Ordering::SeqCst) {
+                    let mut answer =
+                        lookup_answer(lookup.request_id, LookupType::Failed, "", false);
+                    let response = answer.command.lookup_topic_response.as_mut().unwrap();
+                    response.error = Some(proto::ServerError::ServiceNotReady as i32);
+                    return Answer::Bytes(encode(answer));
+                }
+            }
+            if command.subscribe.is_some() && connection > 0 {
+                // the new subscription is slow
+                return Answer::Bytes(vec![]);
+            }
+            let Some(flow) = &command.flow else {
+                return Answer::Usual;
+            };
+            let message = |entry_id| {
+                encode(crate::message::Message {
+                    command: proto::BaseCommand {
+                        r#type: proto::base_command::Type::Message as i32,
+                        message: Some(proto::CommandMessage {
+                            consumer_id: flow.consumer_id,
+                            message_id: MessageIdData {
+                                ledger_id: 1,
+                                entry_id,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    payload: Some(Payload {
+                        metadata: Default::default(),
+                        data: serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap(),
+                    }),
+                })
+            };
+            Answer::Bytes((0..3).flat_map(message).collect())
+        })
+        .await;
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = consumer_with(&client, "topic", "sub", SubType::Shared).await;
+        let number = |msg: Message<TestData>| msg.deserialize().unwrap().msg;
+        let first = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        assert_eq!(number(first.unwrap()), 0);
+
+        has_topic.store(false, Ordering::SeqCst);
+        kill_writer(&mut consumer).await;
+        while broker.commands(|c| c.lookup_topic.clone()).len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let held = recv_within(&mut consumer, Duration::from_secs(1)).await;
+        assert_eq!(
+            number(held.expect("nothing while no broker has the topic")),
+            1
+        );
+
+        has_topic.store(true, Ordering::SeqCst);
+        while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let too_late = recv_within(&mut consumer, Duration::from_millis(500)).await;
+        assert_eq!(too_late.ok().map(number), None, "the broker sends it again");
+    }
+
     /// The engine handles the first ack, finds the connection dead, and the others wait.
     #[tokio::test]
     #[cfg(any(
