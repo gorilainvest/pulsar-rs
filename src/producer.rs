@@ -3382,8 +3382,10 @@ pub(crate) mod tests {
 
         // this one makes the producer reconnect
         let last = producer.send_non_blocking("6");
-        let (_, receipts) = soon(future::join(last, future::join_all(receipts))).await;
-        for receipt in receipts {
+        // before the ping on the new connection times out, because that ends each wait too
+        let receipts = tokio::time::timeout(Duration::from_secs(2), future::join_all(receipts));
+        let (_, receipts) = soon(future::join(last, receipts)).await;
+        for receipt in receipts.expect("a message is still pending after its timeout") {
             assert!(is_timeout(&receipt.unwrap_err()));
         }
         let creations = || broker.commands(|c| c.producer.clone());
@@ -3661,6 +3663,48 @@ pub(crate) mod tests {
             };
             assert_eq!(creations, 1, "same connection: {same_connection}");
         }
+    }
+
+    /// The application can drop the future of a send, for example because of a timeout of its own.
+    /// If the message had no place in the queue yet, it is never sent, also not again after a
+    /// reconnection, and the messages after it still go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_send_that_waits_for_the_full_queue_is_never_sent() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let (close, closes) = std::sync::mpsc::channel::<()>();
+        let closes = std::sync::Mutex::new(closes);
+        let broker = FakeBroker::start(move |connection, command| match command.send {
+            Some(_) if connection == 0 => {
+                let _ = tokio::task::block_in_place(|| closes.lock().unwrap().recv());
+                Answer::CloseConnection
+            }
+            _ => Answer::Usual,
+        })
+        .await;
+        let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(8)).await;
+
+        let mut receipts = Vec::new();
+        let dropped = loop {
+            let i = receipts.len() as u64;
+            assert!(i < 20, "the queue never was full");
+            let message = if i == 1 { large_message() } else { "x".into() };
+            let send = producer.send_non_blocking(message);
+            match tokio::time::timeout(Duration::from_millis(500), send).await {
+                Ok(receipt) => receipts.push(receipt.unwrap()),
+                Err(_) => break i,
+            }
+        };
+        drop(close);
+
+        soon(try_join_all(receipts)).await.unwrap();
+        let next = async { producer.send_non_blocking("x").await.unwrap().await };
+        assert_eq!(soon(next).await.unwrap().sequence_id, dropped + 1);
+        let mut ids = broker.commands(|c| Some(c.send.as_ref()?.sequence_id));
+        ids.retain(|(connection, _)| *connection > 0);
+        let ids: Vec<_> = ids.into_iter().map(|(_, id)| id).collect();
+        let expected: Vec<_> = (0..dropped).chain([dropped + 1]).collect();
+        assert_eq!(ids, expected);
     }
 
     /// After a reconnection, the new connection hangs while the producer sends its messages again.
