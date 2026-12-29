@@ -2116,10 +2116,10 @@ mod tests {
                         }),
                         ..Default::default()
                     },
-                    payload: Some(Payload {
+                    payload: Some(Ok(Payload {
                         metadata: Default::default(),
                         data: serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap(),
-                    }),
+                    })),
                 })
             };
             Answer::Bytes((0..3).flat_map(message).collect())
