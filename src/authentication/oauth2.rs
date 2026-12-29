@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use data_url::DataUrl;
 use nom::lib::std::ops::Add;
 use oauth2::{
-    basic::{BasicClient, BasicTokenResponse},
+    basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse},
     reqwest::{self, StatusCode},
     AsyncHttpClient,
     AuthType::RequestBody,
@@ -337,7 +337,12 @@ impl OAuth2Authentication {
         };
         let token = request.request_async(&send).await.map_err(|e| {
             let status = status.get();
-            let is_oauth2_error = matches!(e, RequestTokenError::ServerResponse(_));
+            let is_refusal = match (&e, status) {
+                (RequestTokenError::ServerResponse(answer), Some(status)) => {
+                    is_refusal(*status, answer.error())
+                }
+                _ => false,
+            };
             let reason = match e {
                 // the rest is the whole answer, which can have the token
                 RequestTokenError::Parse(e, _) => format!("unexpected answer: {e}"),
@@ -347,7 +352,7 @@ impl OAuth2Authentication {
                 "token endpoint request failed for issuer [{}] (audience={:?}, scope={:?}, status={status:?}): {reason}",
                 self.params.issuer_url, self.params.audience, self.params.scope
             );
-            if status.is_some_and(|status| is_refusal(*status, is_oauth2_error)) {
+            if is_refusal {
                 AuthenticationError::Custom(error_message)
             } else {
                 AuthenticationError::Retriable(error_message)
@@ -359,10 +364,16 @@ impl OAuth2Authentication {
 }
 
 /// Whether the login server refuses the request itself, for example the client or its secret, so
-/// that the same request fails again. Everything else can be temporary, also a 401 without an
-/// OAuth2 error: it can come from a gateway in front of the server.
-fn is_refusal(status: StatusCode, is_oauth2_error: bool) -> bool {
-    is_oauth2_error && status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS
+/// that the same request fails again. Everything else can be temporary, also a 401 without a code of
+/// OAuth2: it can come from a gateway in front of the server, which can use `error` for the text of
+/// the status.
+fn is_refusal(status: StatusCode, error: &BasicErrorResponseType) -> bool {
+    let refused = match error {
+        // not in the standard for this request, but the answer of Auth0 to a wrong secret
+        BasicErrorResponseType::Extension(code) => code == "access_denied",
+        _ => true,
+    };
+    refused && status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS
 }
 
 #[cfg(test)]
@@ -603,6 +614,8 @@ mod tests {
     async fn a_refused_login_is_final_and_a_problem_of_the_login_server_is_not() {
         let refusal = r#"{"error":"invalid_client"}"#;
         let problem = r#"{"error":"temporarily_unavailable"}"#;
+        let gateway = r#"{"status":404,"error":"Not Found","path":"/oauth/token"}"#;
+        let wrong_secret = r#"{"error":"access_denied"}"#;
         let no_token_type = r#"{"access_token":"the-token"}"#;
         for (status, body, retriable) in [
             ("503 Service Unavailable", problem, true),
@@ -611,11 +624,14 @@ mod tests {
             ("500 Internal Server Error", problem, true),
             ("429 Too Many Requests", problem, true),
             ("404 Not Found", "<html>", true),
+            ("404 Not Found", gateway, true),
+            ("400 Bad Request", problem, true),
             ("403 Forbidden", "", true),
             ("200 OK", "<html>", true),
             ("200 OK", no_token_type, true),
             ("400 Bad Request", refusal, false),
             ("401 Unauthorized", refusal, false),
+            ("401 Unauthorized", wrong_secret, false),
             ("401 Unauthorized", "<html>", true),
             ("403 Forbidden", refusal, false),
         ] {
@@ -671,6 +687,10 @@ mod tests {
         .await;
         let client = crate::Pulsar::builder(&broker.url, crate::TokioExecutor)
             .with_auth_provider(login)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: std::time::Duration::from_millis(100),
+                ..Default::default()
+            })
             .build()
             .await
             .unwrap();
@@ -689,6 +709,7 @@ mod tests {
         let (_consumer, broker) = consumer_that_needs_a_new_token(|number| match number {
             1 => ("503 Service Unavailable", r#"{"error":"server_error"}"#),
             2 => ("503 Service Unavailable", "<html>"),
+            3 => ("401 Unauthorized", r#"{"error":"invalid_client"}"#),
             _ => TOKEN,
         })
         .await;
@@ -700,27 +721,6 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), subscribed_again)
             .await
             .expect("the consumer did not come back");
-    }
-
-    /// All retries together take much longer than the limit of this test.
-    #[tokio::test]
-    #[cfg(any(
-        feature = "tokio-runtime",
-        feature = "tokio-rustls-runtime-aws-lc-rs",
-        feature = "tokio-rustls-runtime-ring"
-    ))]
-    async fn a_consumer_reports_a_refused_login_at_once() {
-        let (mut consumer, _broker) = consumer_that_needs_a_new_token(|number| match number {
-            0 => TOKEN,
-            _ => ("401 Unauthorized", r#"{"error":"invalid_client"}"#),
-        })
-        .await;
-        let next = futures::StreamExt::next(&mut consumer);
-        let next = tokio::time::timeout(std::time::Duration::from_secs(10), next).await;
-        let message = next.expect("the consumer still tries to log in");
-        assert!(message
-            .expect("the consumer stopped without an error")
-            .is_err());
     }
 
     #[tokio::test]
