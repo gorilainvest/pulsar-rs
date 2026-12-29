@@ -2043,7 +2043,7 @@ mod tests {
             let mut consumer = new_consumer(&client, &topic, sub_type, 1000, None).await;
             let mut received = Vec::new();
             loop {
-                // copies come right after the last message, a reconnection can take longer
+                // copies come right after the reconnection
                 let done = received.last() == Some(&99);
                 let wait = Duration::from_secs(if done { 1 } else { 15 });
                 let Ok(msg) = recv_within(&mut consumer, wait).await else {
@@ -2055,6 +2055,10 @@ mod tests {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 consumer.ack(&msg).await.unwrap();
+                if received.last() == Some(&99) {
+                    // the engine answers after the reconnection
+                    connection_of(&mut consumer).await;
+                }
             }
 
             // the message that the application had in hand can come twice in a row
