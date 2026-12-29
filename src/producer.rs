@@ -168,7 +168,9 @@ pub struct ProducerOptions {
     pub access_mode: Option<i32>,
     /// Whether to block if the internal pending queue, whose size is configured by
     /// [`crate::client::PulsarBuilder::with_outbound_channel_size`] is full, when awaiting
-    /// [`Producer::send_non_blocking`]. (default: false)
+    /// [`Producer::send_non_blocking`]. After the operation timeout, it fails with an
+    /// [`Io`](ConnectionError::Io) error of the kind `TimedOut`. With batches, the returned future
+    /// has the error. (default: false)
     pub block_queue_if_full: bool,
     pub routing_policy: Option<RoutingPolicy>,
 }
@@ -414,6 +416,10 @@ impl<Exe: Executor> Producer<Exe> {
     /// # }
     /// ```
     ///
+    /// If this function returns an error, the message was not sent. An error of the returned future
+    /// can also come after the broker got the message. Without batches, each of the two takes at most
+    /// the operation timeout.
+    ///
     /// A message above the size limit of the broker is not sent, and fails with
     /// [`crate::error::ConnectionError::MessageTooLarge`]. This function returns the error, but in a
     /// batch the returned future has it, inside [`ProducerError::Batch`]. The future also has the
@@ -516,6 +522,11 @@ impl<Exe: Executor> Producer<Exe> {
         }
     }
 
+    /// Closes the producer. The broker first gets the messages that were sent before, except if the
+    /// connection is broken: then they fail with [`ProducerError::Closed`].
+    ///
+    /// The messages of a batch that is not full yet are not sent, and fail with
+    /// [`ProducerError::Closed`]. Call [`send_batch`](Self::send_batch) before to send them.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close(&mut self) -> Result<(), Error> {
         match &mut self.inner {
@@ -638,6 +649,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                 connection,
                 ready: true,
                 schema_version,
+                login_refused: false,
             }),
         });
 
@@ -909,6 +921,8 @@ struct ProducerState<Exe: Executor> {
     /// Schema version returned by the broker in `CommandProducerSuccess`, used for the messages
     /// that do not set one
     schema_version: Option<Vec<u8>>,
+    /// whether the last re-creation ended with a refused login
+    login_refused: bool,
 }
 
 #[derive(Default)]
@@ -939,7 +953,8 @@ impl Pending {
 impl<Exe: Executor> ProducerConnection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn send(self: &Arc<Self>, mut message: ProducerMessage) -> Result<SendFuture, Error> {
-        let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+        let operation_timeout = self.client.operation_retry_options.operation_timeout;
+        let deadline = Instant::now() + operation_timeout;
         let sequence_id = self.sequence_id.get();
         loop {
             let state = self
@@ -950,19 +965,24 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 if message.schema_version.is_none() {
                     message.schema_version = state.schema_version.clone();
                 }
-                match state
-                    .connection
-                    .sender()
-                    .send(
-                        self.id,
-                        self.name.clone(),
-                        sequence_id,
-                        message.clone(),
-                        self.options.block_queue_if_full,
-                    )
-                    .await
-                {
+                let sent = state.connection.sender().send(
+                    self.id,
+                    self.name.clone(),
+                    sequence_id,
+                    message.clone(),
+                    self.options.block_queue_if_full,
+                );
+                pin_mut!(sent); // large, and `wait_until` would hold several copies
+                let Some(sent) = self.wait_until(sent, deadline).await else {
+                    // not in the queue and not pending, so it can never be sent anymore
+                    let error = timed_out("no room in the outbound queue within the timeout");
+                    return Err(ProducerError::Connection(error).into());
+                };
+                match sent {
                     Ok(receipt) => {
+                        // the wait for the queue does not count, or a message could expire right
+                        // after it got its place
+                        let deadline = Instant::now() + operation_timeout;
                         let (tx, rx) = oneshot::channel();
                         let epoch = {
                             let mut pending = self.pending.lock().unwrap();
@@ -1073,7 +1093,9 @@ impl<Exe: Executor> ProducerConnection<Exe> {
         retry: bool,
     ) -> Result<(), Error> {
         loop {
-            match self.recreate(state).await {
+            let recreated = self.recreate(state).await;
+            state.login_refused = matches!(&recreated, Err(e) if is_refused_login(e));
+            match recreated {
                 Ok(()) => break,
                 Err(e) if is_permanent(&e) => {
                     let messages = std::mem::take(&mut self.pending.lock().unwrap().messages);
@@ -1131,10 +1153,13 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 continue; // acknowledged meanwhile
             };
             let connection = state.connection.clone();
-            let receipt = connection
-                .sender()
-                .send(self.id, self.name.clone(), sequence_id, message, true)
-                .await;
+            let sender = state.connection.sender();
+            let resent = sender.send(self.id, self.name.clone(), sequence_id, message, true);
+            pin_mut!(resent);
+            let Some(receipt) = self.wait_until(resent, deadline).await else {
+                self.expire(sequence_id);
+                continue;
+            };
             // a failed resend is handled by its receipt task, like a failed receipt
             let receipt = async move { receipt?.await };
             self.wait_for_receipt(sequence_id, epoch, deadline, true, connection, receipt)?;
@@ -1150,7 +1175,12 @@ impl<Exe: Executor> ProducerConnection<Exe> {
         // unloading the topic), and do not spin if it keeps closing the producer (e.g. bookies
         // down) or cannot be reached.
         // shortcut: fixed delay, use an exponential backoff if that is not enough
-        self.client.executor.delay(Duration::from_millis(100)).await;
+        let mut pause = Duration::from_millis(100);
+        if state.login_refused {
+            // the application can go on sending, and many refused logins can lock the account
+            pause = pause.max(self.client.operation_retry_options.retry_delay);
+        }
+        self.client.executor.delay(pause).await;
         let closed = self.pending.lock().unwrap().closed;
         if closed {
             return Err(ProducerError::Closed.into());
@@ -1162,11 +1192,21 @@ impl<Exe: Executor> ProducerConnection<Exe> {
             self.topic,
             state.connection.id()
         );
-        if let Err(e) = state.connection.sender().close_producer(self.id).await {
-            error!(
-                "could not close producer {:?}({}) for topic {}: {:?}",
-                self.name, self.id, self.topic, e
-            );
+        let exclusive = proto::ProducerAccessMode::Exclusive as i32;
+        if state.connection.is_valid() || self.options.access_mode == Some(exclusive) {
+            // The new producer may get the same connection, where the broker first has to close the
+            // old one. It refuses an exclusive producer for good while the old one is on any
+            // connection.
+            let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
+            if let Err(e) = self.close_on(&state.connection, deadline).await {
+                error!(
+                    "could not close producer {:?}({}) for topic {}: {:?}",
+                    self.name, self.id, self.topic, e
+                );
+            }
+        } else {
+            // the new producer needs another connection, and an answer may never come on this one
+            state.connection.sender().abandon_producer(self.id);
         }
         // the lookup and the creation retry for as long as the broker is not ready: stop on close,
         // so that a dropped producer does not keep the client and its connections alive
@@ -1193,7 +1233,7 @@ impl<Exe: Executor> ProducerConnection<Exe> {
         if !is_open() {
             if created.is_ok() {
                 // closed meanwhile: do not leave the producer open on the broker
-                let _ = state.connection.sender().close_producer(self.id).await;
+                state.connection.sender().abandon_producer(self.id);
             }
             return Err(ProducerError::Closed.into());
         }
@@ -1288,11 +1328,33 @@ impl<Exe: Executor> ProducerConnection<Exe> {
     /// Closes the producer, which is then no longer re-created.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn close(&self) -> Result<CommandSuccess, ConnectionError> {
-        self.pending.lock().unwrap().closed = true;
+        self.stop_recreating();
         // a re-creation running longer than that closes the producer itself when it ends
         let deadline = Instant::now() + self.client.operation_retry_options.operation_timeout;
         let connection = self.lock_state(deadline).await?.connection.clone();
-        connection.sender().close_producer(self.id).await
+        self.close_on(&connection, deadline).await
+    }
+
+    fn stop_recreating(&self) {
+        self.pending.lock().unwrap().closed = true;
+    }
+
+    /// Closes the producer on this connection after its messages, which can take until `deadline`,
+    /// then waits for the answer.
+    async fn close_on(
+        &self,
+        connection: &Connection<Exe>,
+        deadline: Instant,
+    ) -> Result<CommandSuccess, ConnectionError> {
+        let sender = connection.sender();
+        let queued = sender.close_producer(self.id);
+        pin_mut!(queued);
+        let Some(answer) = self.wait_until(queued, deadline).await else {
+            // the messages in front expired too, so the close can overtake them now
+            sender.abandon_producer(self.id);
+            return Err(timed_out("no room in the outbound queue for the close"));
+        };
+        answer?.await
     }
 }
 
@@ -1308,9 +1370,22 @@ fn expired() -> Error {
     .into()
 }
 
-/// Errors after which re-creating the producer cannot succeed.
+fn is_refused_login(error: &Error) -> bool {
+    match error {
+        Error::Connection(e)
+        | Error::Producer(ProducerError::Connection(e))
+        | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => e.is_refused_login(),
+        _ => false,
+    }
+}
+
+/// Errors after which another attempt most likely fails too, so the pending messages fail at once
+/// with the reason.
 fn is_permanent(error: &Error) -> bool {
     use proto::ServerError as E;
+    if is_refused_login(error) {
+        return true;
+    }
     let kind = match error {
         Error::Producer(ProducerError::Closed) => return true,
         Error::Connection(ConnectionError::PulsarError(kind, _))
@@ -1335,13 +1410,16 @@ fn is_permanent(error: &Error) -> bool {
 
 impl<Exe: Executor> std::ops::Drop for TopicProducer<Exe> {
     fn drop(&mut self) {
+        if self.options.enabled_batching() {
+            // `message_send_loop` closes the producer: from here, the close would overtake the
+            // batches that the loop still has
+            self.connection.stop_recreating();
+            return;
+        }
         let conn = self.connection.clone();
         let id = self.id;
         let name = self.name.clone();
         let topic = self.topic.clone();
-        if let Some(mut batch) = self.batch.take() {
-            batch.msg_sender.close_channel();
-        }
         let _ = self.client.executor.spawn(Box::pin(async move {
             if let Err(e) = conn.close().await {
                 error!(
@@ -1856,7 +1934,6 @@ pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use assert_matches::assert_matches;
     use futures::executor::block_on;
     use log::LevelFilter;
 
@@ -3049,24 +3126,34 @@ pub(crate) mod tests {
         assert_eq!(sent, [(LAST, 2), (LAST, 3), (LAST, 4)]);
     }
 
-    /// The broker stops reading, as when a proxy in front of it hangs, but the connection stays open.
-    /// The outbound queue fills up, and `block_queue_if_full` makes the next message wait. As
-    /// `TestRequestOnCnx_TimeoutWhileSendQueueFull` of the Go client.
-    #[tokio::test]
-    #[ignore = "a message that waits for room in the outbound queue has no time limit"]
-    async fn a_send_that_waits_for_the_full_queue_times_out() {
-        use crate::test_utils::{Answer, FakeBroker};
+    /// Fails, instead of waiting forever, if `future` takes more than 10 s.
+    async fn soon<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(10), future)
+            .await
+            .expect("still waiting after 10 s")
+    }
 
-        let broker = FakeBroker::start(|connection, command| match command.send {
-            Some(_) if connection == 0 => Answer::StopReading,
-            _ => Answer::Usual,
+    async fn wait_for_command<T>(
+        broker: &test_utils::FakeBroker,
+        select: impl Fn(&proto::BaseCommand) -> Option<T>,
+    ) {
+        soon(async {
+            while broker.commands(&select).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
-        .await;
+        .await
+    }
+
+    /// A producer whose outbound queue has room for one message, and which waits for the queue.
+    async fn producer_with_a_short_queue(
+        broker: &test_utils::FakeBroker,
+        operation_timeout: Duration,
+    ) -> Producer<TokioExecutor> {
         let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
             .with_outbound_channel_size(1)
             .with_operation_retry_options(crate::OperationRetryOptions {
-                // long enough to fill the queue before the first message times out
-                operation_timeout: Duration::from_secs(3),
+                operation_timeout,
                 ..Default::default()
             })
             .build()
@@ -3077,41 +3164,221 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let builder = pulsar.producer().with_topic("topic").with_options(options);
-        let mut producer = builder.build().await.unwrap();
+        let producer = builder.build().await.unwrap();
+        // A ping without an answer closes the connection, which ends each wait too. The first one
+        // comes with the connection, and the next one after a minute.
+        wait_for_command(broker, |c| c.ping).await;
+        producer
+    }
 
-        // A ping without an answer closes the connection, which ends the wait too. The first one comes
-        // with the connection, and the next one after a minute.
-        while broker.commands(|c| c.ping).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+    /// Does not fit in the buffers of the socket, so nothing comes after it until the broker reads.
+    fn large_message() -> String {
+        "x".repeat(12_000_000)
+    }
+
+    fn is_timeout(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::Producer(ProducerError::Connection(ConnectionError::Io(e)))
+            | Error::Connection(ConnectionError::Io(e))
+                if e.kind() == std::io::ErrorKind::TimedOut
+        )
+    }
+
+    /// Many attempts with a wrong password can lock the account.
+    #[tokio::test]
+    async fn a_producer_does_not_log_in_again_and_again_after_a_refusal() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match connection {
+            0 if command.send.is_none() => Answer::Usual,
+            0 => Answer::CloseConnection,
+            _ => Answer::Bytes(test_utils::refusal(
+                0,
+                proto::ServerError::AuthenticationError,
+            )),
+        })
+        .await;
+        let retry_delay = Duration::from_secs(1);
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+
+        let start = Instant::now();
+        for _ in 0..3 {
+            let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
+            let error = sent.unwrap_err();
+            assert!(error.to_string().contains("AuthenticationError"), "{error}");
         }
-        // The broker reads the first message. The second one does not fit in the buffers of the
-        // socket, so the connection can send nothing more, and the next ones fill the queue.
+        // one for each message, after the first connection
+        assert_eq!(broker.commands(|c| c.connect.clone()).len(), 4);
+        assert!(start.elapsed() >= 2 * retry_delay, "no pause");
+    }
+
+    /// As the broker does when it unloads the topic.
+    fn close_by_the_broker(producer_id: u64) -> test_utils::Answer {
+        let close = crate::connection::messages::close_producer(producer_id, u64::MAX);
+        test_utils::Answer::Bytes(test_utils::encode(close))
+    }
+
+    fn not_ready(request_id: u64) -> test_utils::Answer {
+        test_utils::Answer::Bytes(test_utils::encode(crate::message::Message {
+            command: proto::BaseCommand {
+                r#type: proto::base_command::Type::Error as i32,
+                error: Some(proto::CommandError {
+                    request_id,
+                    error: proto::ServerError::ServiceNotReady as i32,
+                    message: "not ready".to_owned(),
+                }),
+                ..Default::default()
+            },
+            payload: None,
+        }))
+    }
+
+    /// The broker stops reading, as when a proxy in front of it hangs, but the connection stays open.
+    /// The outbound queue fills up, and `block_queue_if_full` makes the next message wait. As
+    /// `TestRequestOnCnx_TimeoutWhileSendQueueFull` of the Go client.
+    #[tokio::test]
+    async fn a_send_that_waits_for_the_full_queue_times_out() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match command.send {
+            Some(_) if connection == 0 => Answer::StopReading,
+            _ => Answer::Usual,
+        })
+        .await;
+        // long enough to fill the queue before the first message times out
+        let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(3)).await;
+
         for i in 0..20 {
-            let size = if i == 1 { 30_000_000 } else { 1 };
-            let send = producer.send_non_blocking("x".repeat(size));
-            let sent = tokio::time::timeout(Duration::from_secs(8), send).await;
-            if let Err(error) = sent.expect("still waiting for the queue") {
-                // not `SlowDown`, which means that the send did not wait
-                assert_matches!(
-                    error,
-                    Error::Producer(ProducerError::Connection(ConnectionError::Io(e)))
-                        if e.kind() == std::io::ErrorKind::TimedOut
-                );
-                return;
-            }
+            let message = if i == 1 { large_message() } else { "x".into() };
+            let Err(error) = soon(producer.send_non_blocking(message)).await else {
+                continue;
+            };
+            // not `SlowDown`, which means that the send did not wait
+            assert!(is_timeout(&error), "{error:?}");
+
+            // the next connection gets the messages after it, but not this one
+            let next = async { producer.send_non_blocking("x").await.unwrap().await };
+            assert_eq!(soon(next).await.unwrap().sequence_id, i + 1);
+            let mut ids = broker.commands(|c| Some(c.send.as_ref()?.sequence_id));
+            ids.retain(|(connection, _)| *connection > 0);
+            assert!(ids.windows(2).all(|pair| pair[0].1 < pair[1].1), "{ids:?}");
+            assert!(ids.iter().all(|(_, id)| *id != i), "{ids:?} has {i}");
+            return;
         }
         panic!("the queue never was full");
+    }
+
+    /// The first connection gives no receipts, and the next one hangs while the producer sends the
+    /// messages again. Those that wait for the queue there must still expire.
+    #[tokio::test]
+    async fn a_resend_that_waits_for_the_full_queue_times_out() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match command.send {
+            Some(_) if connection == 0 => Answer::Bytes(Vec::new()),
+            Some(_) => Answer::StopReading,
+            _ => Answer::Usual,
+        })
+        .await;
+        let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(3)).await;
+
+        let first = producer.send_non_blocking("0").await.unwrap();
+        // the others are still pending when this one times out
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut receipts = Vec::new();
+        for i in 1..6 {
+            let message = if i == 2 { large_message() } else { "x".into() };
+            receipts.push(producer.send_non_blocking(message).await.unwrap());
+        }
+        assert!(is_timeout(&soon(first).await.unwrap_err()));
+
+        // this one makes the producer reconnect
+        let last = producer.send_non_blocking("6");
+        let (_, receipts) = soon(future::join(last, future::join_all(receipts))).await;
+        for receipt in receipts {
+            assert!(is_timeout(&receipt.unwrap_err()));
+        }
+        let creations = || broker.commands(|c| c.producer.clone());
+        soon(async {
+            while creations().last().unwrap().0 != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
+    /// The broker closes the producer on the first copy of each message, and for a while it creates
+    /// no new one. The second message waits for the first time, and then again for its receipt.
+    #[tokio::test]
+    async fn the_wait_before_a_send_leaves_the_whole_time_for_the_receipt() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let operation_timeout = Duration::from_secs(2);
+        let state = std::sync::Mutex::new((0, Instant::now()));
+        let broker = FakeBroker::start(move |_, command| {
+            let (next_id, ready_at) = &mut *state.lock().unwrap();
+            match command {
+                proto::BaseCommand { send: Some(r), .. } if r.sequence_id == *next_id => {
+                    *next_id += 1;
+                    *ready_at = Instant::now() + operation_timeout * 2 / 3;
+                    close_by_the_broker(r.producer_id)
+                }
+                proto::BaseCommand {
+                    producer: Some(r), ..
+                } if Instant::now() < *ready_at => not_ready(r.request_id),
+                _ => Answer::Usual,
+            }
+        })
+        .await;
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout,
+                retry_delay: Duration::from_millis(20),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+
+        let first = producer.send_non_blocking("0").await.unwrap();
+        wait_for_command(&broker, |c| c.close_producer).await;
+        let start = Instant::now();
+        let second = async { producer.send_non_blocking("1").await.unwrap().await };
+        let (first, second) = soon(future::join(first, second)).await;
+        first.unwrap();
+        second.expect("the wait before the send counted for the receipt");
+        assert!(start.elapsed() > operation_timeout, "the test was too fast");
     }
 
     /// The application waits for the receipts only after it closed or dropped the producer. As
     /// `TestExplicitCloseReturnsAfterPendingCallbacks` of the Go client.
     #[tokio::test]
-    #[ignore = "a producer that closes can overtake its own messages, and they get no receipt"]
     async fn a_producer_that_closes_first_sends_its_messages() {
         let pulsar = test_utils::new_pulsar().await;
-        for drops in [false, true] {
+        let cases = [
+            (false, None),
+            (true, None),
+            (false, Some(2)),
+            (true, Some(2)),
+        ];
+        for (drops, batch_size) in cases {
             let topic = format!("producer_close_{}", rand::random::<u32>());
-            let mut producer = pulsar.producer().with_topic(topic).build().await.unwrap();
+            let options = ProducerOptions {
+                batch_size,
+                ..Default::default()
+            };
+            let builder = pulsar.producer().with_topic(topic).with_options(options);
+            let mut producer = builder.build().await.unwrap();
             let mut receipts = Vec::new();
             for i in 0..50 {
                 receipts.push(producer.send_non_blocking(format!("{i}")).await.unwrap());
@@ -3123,7 +3390,197 @@ pub(crate) mod tests {
             }
             let receipts = tokio::time::timeout(Duration::from_secs(10), try_join_all(receipts));
             let receipts = receipts.await.expect("still waiting for a receipt");
-            assert!(receipts.is_ok(), "dropped: {drops}, {receipts:?}");
+            assert!(
+                receipts.is_ok(),
+                "dropped: {drops}, batches: {batch_size:?}, {receipts:?}"
+            );
+        }
+    }
+
+    /// The broker reads again only after the close gave up. It must still get the close, or it keeps
+    /// the producer for as long as the connection is open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_close_that_waits_for_the_full_queue_times_out() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let (read_again, reads_again) = std::sync::mpsc::channel::<()>();
+        let reads_again = std::sync::Mutex::new(reads_again);
+        let broker = FakeBroker::start(move |_, command| {
+            if command.send.as_ref().is_some_and(|r| r.sequence_id == 0) {
+                let _ = tokio::task::block_in_place(|| reads_again.lock().unwrap().recv());
+            }
+            Answer::Usual
+        })
+        .await;
+        let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(1)).await;
+        for message in ["x".into(), large_message(), "x".into()] {
+            drop(producer.send_non_blocking(message).await.unwrap());
+        }
+
+        let error = soon(producer.close()).await.unwrap_err();
+        assert!(is_timeout(&error), "{error:?}");
+        assert!(broker.commands(|c| c.close_producer).is_empty());
+        drop(read_again);
+        wait_for_command(&broker, |c| c.close_producer).await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_producer_with_batches_is_not_created_again() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let closed = std::sync::atomic::AtomicBool::new(false);
+        let broker = FakeBroker::start(move |_, command| match command {
+            proto::BaseCommand { send: Some(r), .. } => {
+                closed.store(true, Ordering::SeqCst);
+                close_by_the_broker(r.producer_id)
+            }
+            proto::BaseCommand {
+                producer: Some(r), ..
+            } if closed.load(Ordering::SeqCst) => not_ready(r.request_id),
+            _ => Answer::Usual,
+        })
+        .await;
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: Duration::from_millis(20),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let options = ProducerOptions {
+            batch_timeout: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let builder = pulsar.producer().with_topic("topic").with_options(options);
+        let mut producer = builder.build().await.unwrap();
+
+        let receipt = producer.send_non_blocking("x").await.unwrap();
+        wait_for_command(&broker, |c| c.close_producer).await;
+        drop(producer);
+        // before the operation timeout of 30 s
+        assert!(soon(receipt).await.is_err());
+    }
+
+    /// The new producer waits for exclusive access when the application drops it, and gets the access
+    /// only after the close gave up.
+    #[tokio::test]
+    async fn a_producer_created_after_its_drop_does_not_keep_the_topic() {
+        let operation_timeout = Duration::from_secs(3);
+        let pulsar = Pulsar::builder("pulsar://127.0.0.1:6650", TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout,
+                retry_delay: Duration::from_millis(100),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let topic = format!("producer_late_creation_{}", rand::random::<u32>());
+        let producer = |access_mode: proto::ProducerAccessMode| {
+            let options = ProducerOptions {
+                access_mode: Some(access_mode as i32),
+                ..Default::default()
+            };
+            let builder = pulsar.producer().with_topic(&topic).with_options(options);
+            async { soon(builder.build()).await.unwrap() }
+        };
+        let mut dropped = producer(proto::ProducerAccessMode::WaitForExclusive).await;
+        test_utils::unload_topic("public", "default", &topic).await;
+        let owner = producer(proto::ProducerAccessMode::Exclusive).await;
+        let error = dropped.send_non_blocking("x").await.err().unwrap();
+        assert!(is_timeout(&error), "{error:?}");
+        drop(dropped);
+        tokio::time::sleep(2 * operation_timeout).await;
+
+        drop(owner);
+        producer(proto::ProducerAccessMode::WaitForExclusive).await;
+    }
+
+    /// The connection gives no receipt, and either answers nothing at all or still works. The
+    /// producer goes on without the answer to its close, but a broker that reads gets the close, or
+    /// it would refuse a second producer with this name.
+    #[tokio::test]
+    async fn a_producer_leaves_a_broken_connection_at_once() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        for silent in [true, false] {
+            let broker = FakeBroker::start(move |connection, command| {
+                let no_answer = command.send.is_some() || command.close_producer.is_some();
+                match connection {
+                    0 if no_answer && silent => Answer::StopReading,
+                    0 if no_answer => Answer::Bytes(Vec::new()),
+                    _ => Answer::Usual,
+                }
+            })
+            .await;
+            let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(1)).await;
+            let first = producer.send_non_blocking("0").await.unwrap();
+            assert!(is_timeout(&soon(first).await.unwrap_err()));
+
+            // it has the same time limit as the close
+            let second = producer.send_non_blocking("1").await;
+            let second = second.unwrap_or_else(|e| panic!("silent: {silent}, {e:?}"));
+            soon(second).await.unwrap();
+            let closes = broker.commands(|c| c.close_producer);
+            let closed_on: Vec<_> = closes.iter().map(|(connection, _)| *connection).collect();
+            assert_eq!(closed_on, if silent { vec![] } else { vec![0] });
+        }
+    }
+
+    /// The old producer is still there, until the broker answers the close. On the same connection,
+    /// the broker takes a creation for the old one. On another one, it refuses an exclusive one.
+    #[tokio::test]
+    async fn a_producer_waits_until_the_old_one_is_closed() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        for same_connection in [true, false] {
+            let broker = FakeBroker::start(move |_, command| match command {
+                proto::BaseCommand { send: Some(r), .. } if same_connection => {
+                    close_by_the_broker(r.producer_id)
+                }
+                proto::BaseCommand { send: Some(_), .. }
+                | proto::BaseCommand {
+                    close_producer: Some(_),
+                    ..
+                } => Answer::Bytes(Vec::new()),
+                _ => Answer::Usual,
+            })
+            .await;
+            let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+                .with_operation_retry_options(crate::OperationRetryOptions {
+                    operation_timeout: Duration::from_secs(2),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let exclusive = proto::ProducerAccessMode::Exclusive as i32;
+            let options = ProducerOptions {
+                access_mode: (!same_connection).then_some(exclusive),
+                ..Default::default()
+            };
+            let builder = pulsar.producer().with_topic("topic").with_options(options);
+            let mut producer = builder.build().await.unwrap();
+
+            let first = producer.send_non_blocking("0").await.unwrap();
+            let next = async {
+                if !same_connection {
+                    assert!(is_timeout(&first.await.unwrap_err()));
+                }
+                let _ = producer.send_non_blocking("1").await;
+            };
+            let creations = async {
+                wait_for_command(&broker, |c| c.close_producer).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                broker.commands(|c| c.producer.clone()).len()
+            };
+            pin_mut!(next, creations);
+            let creations = match future::select(creations, next).await {
+                Either::Left((creations, _)) => creations,
+                Either::Right((_, creations)) => creations.await,
+            };
+            assert_eq!(creations, 1, "same connection: {same_connection}");
         }
     }
 }
