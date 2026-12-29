@@ -1605,6 +1605,12 @@ impl<Exe: Executor> Connection<Exe> {
         self.sender.error.remove()
     }
 
+    /// The error of the connection. Unlike [`Connection::error`], this does not make the connection
+    /// look valid again for the others that use it.
+    pub(crate) fn last_error(&self) -> Option<ConnectionError> {
+        self.sender.error.last()
+    }
+
     /// Whether the connection can still be used.
     ///
     /// A connection whose writer or receiver stopped is dead for good, whether or not its error
