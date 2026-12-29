@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Debug,
     net::SocketAddr,
     pin::Pin,
@@ -112,7 +112,8 @@ pub(crate) struct Receiver<S: Stream<Item = Result<Message, ConnectionError>>> {
     received_messages: BTreeMap<RequestKey, Message>,
     registrations: Pin<Box<mpsc::UnboundedReceiver<Register>>>,
     shutdown: Pin<Box<oneshot::Receiver<()>>>,
-    ping: Option<oneshot::Sender<()>>,
+    /// the pings that wait for their pong, the oldest one first
+    pings: VecDeque<oneshot::Sender<()>>,
     auth_challenge: mpsc::UnboundedSender<()>,
     closed_producers: ClosedProducers,
     creations: Creations,
@@ -139,7 +140,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Receiver<S> {
             consumers: BTreeMap::new(),
             registrations: Box::pin(registrations),
             shutdown: Box::pin(shutdown),
-            ping: None,
+            pings: VecDeque::new(),
             auth_challenge,
             closed_producers,
             creations,
@@ -215,7 +216,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                     self.consumers.remove(&consumer_id);
                 }
                 Poll::Ready(Some(Register::Ping { resolver })) => {
-                    self.ping = Some(resolver);
+                    self.pings.push_back(resolver);
                 }
                 Poll::Ready(None) => {
                     self.error.set(ConnectionError::Disconnected);
@@ -242,7 +243,7 @@ impl<S: Stream<Item = Result<Message, ConnectionError>>> Future for Receiver<S> 
                             command: BaseCommand { pong: Some(_), .. },
                             ..
                         } => {
-                            if let Some(sender) = self.ping.take() {
+                            if let Some(sender) = self.pings.pop_front() {
                                 let _ = sender.send(());
                             }
                         }
@@ -2505,6 +2506,27 @@ mod tests {
         let built = tokio::time::timeout(Duration::from_secs(15), build).await;
         built.expect("still waiting for the token").unwrap();
         assert_eq!(broker.commands(token_of), [(1, "token 2".to_string())]);
+    }
+
+    /// For example the ping of the client and a `check_connection` of the application.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn pings_at_the_same_time_all_get_their_pong() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, _| Answer::Usual).await;
+        let client = crate::Pulsar::builder(&broker.url, TokioExecutor);
+        let client: crate::Pulsar<_> = client.build().await.unwrap();
+        let connection = client.manager.get_base_connection().await.unwrap();
+        let pings = (0..5).map(|_| connection.sender().send_ping());
+        for result in futures::future::join_all(pings).await {
+            result.unwrap();
+        }
+        assert!(connection.is_valid());
     }
 
     /// Without this flag the broker does not ask for a new token when the old one expires, and
