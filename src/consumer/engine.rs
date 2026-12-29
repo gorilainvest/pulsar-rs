@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     task::Poll,
@@ -207,11 +207,14 @@ pub struct ConsumerEngine<Exe: Executor> {
     messages_rx: Option<mpsc::UnboundedReceiver<RawMessage>>,
     /// taken from `messages_rx`, not processed yet
     received: VecDeque<RawMessage>,
-    /// how many entries at the front of `received` a reader kept from before its last reconnection
+    /// how many entries at the front of `received` are from before the last reconnection
     kept_entries: usize,
     /// the messages of one broker entry, waiting for room in the receive queue (`tx`)
     deliveries: VecDeque<InternalMessageIdDataResult>,
     batch_acks: BatchAckTracker,
+    /// The consumer skips older messages that are still in its receive queue, because the broker
+    /// sends them again.
+    pub(super) oldest_generation: Arc<AtomicU64>,
     /// requests from the application, which ends them by dropping the consumer
     engine_rx: mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
     /// requests from the redelivery tickers
@@ -273,6 +276,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             kept_entries: 0,
             deliveries: VecDeque::new(),
             batch_acks: BatchAckTracker::default(),
+            oldest_generation: Arc::default(),
             engine_rx,
             ticks_rx,
             ticks_tx,
@@ -1327,6 +1331,18 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         let broker_address = self.client.lookup_topic(&self.topic).await?;
 
+        // The broker sends everything again that is not acked. But the new subscription of a reader
+        // starts at its first position again, which can be after the messages that the application
+        // did not get yet. And the broker does not store the messages of a non-persistent topic.
+        let sent_again =
+            self.options.durable != Some(false) && !self.topic.starts_with("non-persistent://");
+        if sent_again {
+            // Only now, so that the application can go on with its messages while no broker has the
+            // topic. But before the subscription, or it gets some of them now and then again.
+            self.oldest_generation
+                .store(self.batch_acks.generation() + 1, Ordering::Release);
+        }
+
         let messages = retry_subscribe_consumer_without_flow(
             &self.client,
             &mut self.connection,
@@ -1341,27 +1357,29 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         .await?;
 
         let old_messages = self.messages_rx.replace(messages);
-        if self.options.durable == Some(false) {
-            // The new subscription of a reader starts at its first position again. That can be
-            // after the messages that the application did not get yet, so keep them, also those
-            // that came after the last look at the old source.
-            if let Some(mut old_messages) = old_messages {
-                while let Some(Some(message)) = old_messages.next().now_or_never() {
-                    if message.command.close_consumer.is_none() {
-                        self.received.push_back(message);
-                    }
+        if sent_again {
+            self.received.clear();
+        } else if let Some(mut old_messages) = old_messages {
+            // keep them, also those that came after the last look at the old source
+            while let Some(Some(message)) = old_messages.next().now_or_never() {
+                if message.command.close_consumer.is_none() {
+                    self.received.push_back(message);
                 }
             }
-        } else {
-            // the application never got these, and the broker sends them again
-            self.received.clear();
         }
         self.kept_entries = self.received.iter().filter(|m| m.payload.is_some()).count();
-        self.batch_acks.reconnected();
         // the broker sends nothing before the flow: re-send the acks first, so that it already
         // has them when it starts dispatching
         self.resend_pending_acks().await;
-        // the kept messages use a part of the window, or each reconnection of a paused reader
+        if sent_again {
+            // The application did not wait: handle its requests from the time of the reconnection
+            // too. Before the end of the old generation, because an ack can complete a batch.
+            while let Some(Some(request)) = self.engine_rx.next().now_or_never() {
+                self.handle_ack_opt(Some(request)).await;
+            }
+        }
+        self.batch_acks.reconnected();
+        // the kept messages use a part of the window, or each reconnection of a paused application
         // would add a window of messages to them
         let kept: i64 = self.received.iter().map(permits_used).sum();
         let permits = (self.batch_size as i64 - kept).max(0);
