@@ -16,6 +16,9 @@ use crate::{connection::RequestKey, error::ConnectionError};
 
 const CRC_CASTAGNOLI: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
 
+/// The number before the checksum of a payload. A payload without a checksum does not have it.
+const CHECKSUM_MAGIC: u16 = 0x0e01;
+
 /// Pulsar binary message
 ///
 /// this structure holds any command sent to pulsar, like looking up a topic or
@@ -25,7 +28,7 @@ pub struct Message {
     /// Basic pulsar command, as defined in Pulsar's protobuf file
     pub command: BaseCommand,
     /// payload for topic messages
-    pub payload: Option<Payload>,
+    pub payload: Option<Result<Payload, DamagedPayload>>,
 }
 
 impl Message {
@@ -245,14 +248,14 @@ impl tokio_util::codec::Encoder<Message> for Codec {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), ConnectionError> {
+        let payload = item.payload.transpose()?;
         let command_size = item.command.encoded_len();
-        let metadata_size = item
-            .payload
+        let metadata_size = payload
             .as_ref()
             .map(|p| p.metadata.encoded_len())
             .unwrap_or(0);
-        let payload_size = item.payload.as_ref().map(|p| p.data.len()).unwrap_or(0);
-        let header_size = if item.payload.is_some() { 18 } else { 8 };
+        let payload_size = payload.as_ref().map(|p| p.data.len()).unwrap_or(0);
+        let header_size = if payload.is_some() { 18 } else { 8 };
         // Total size does not include the size of the 'totalSize' field, so we subtract 4
         let total_size = command_size + metadata_size + payload_size + header_size - 4;
         let mut buf = Vec::with_capacity(total_size + 4);
@@ -263,8 +266,8 @@ impl tokio_util::codec::Encoder<Message> for Codec {
         item.command.encode(&mut buf)?;
 
         // Payload command frame
-        if let Some(payload) = &item.payload {
-            buf.put_u16(0x0e01);
+        if let Some(payload) = &payload {
+            buf.put_u16(CHECKSUM_MAGIC);
 
             let crc_offset = buf.len();
             buf.put_u32(0); // NOTE: Checksum (CRC32c). Overrwritten later to avoid copying.
@@ -317,33 +320,7 @@ impl tokio_util::codec::Decoder for Codec {
                     let command = BaseCommand::decode(command_frame.command)?;
 
                     let payload = if !buf.is_empty() {
-                        let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
-                            ConnectionError::Decoding(format!(
-                                "Error decoding payload frame: {err:?}"
-                            ))
-                        })?;
-
-                        let metadata = Metadata::decode(payload_frame.metadata)?;
-
-                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
-                        let mut reconstructed_crc_data = Vec::new();
-                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
-                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
-                        reconstructed_crc_data.extend_from_slice(buf);
-
-                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
-
-                        let checksum32 = payload_frame.checksum;
-                        if checksum32 == computed_crc_32 {
-                            Some(Payload {
-                                metadata,
-                                data: buf.to_vec(),
-                            })
-                        } else {
-                            return Err(ConnectionError::Decoding(
-                                "Checksum mismatch, invalid payload".to_string(),
-                            ));
-                        }
+                        Some(decode_payload(&command, buf)?)
                     } else {
                         None
                     };
@@ -372,14 +349,14 @@ impl asynchronous_codec::Encoder for Codec {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn encode(&mut self, item: Message, dst: &mut BytesMut) -> Result<(), ConnectionError> {
+        let payload = item.payload.transpose()?;
         let command_size = item.command.encoded_len();
-        let metadata_size = item
-            .payload
+        let metadata_size = payload
             .as_ref()
             .map(|p| p.metadata.encoded_len())
             .unwrap_or(0);
-        let payload_size = item.payload.as_ref().map(|p| p.data.len()).unwrap_or(0);
-        let header_size = if item.payload.is_some() { 18 } else { 8 };
+        let payload_size = payload.as_ref().map(|p| p.data.len()).unwrap_or(0);
+        let header_size = if payload.is_some() { 18 } else { 8 };
         // Total size does not include the size of the 'totalSize' field, so we subtract 4
         let total_size = command_size + metadata_size + payload_size + header_size - 4;
         let mut buf = Vec::with_capacity(total_size + 4);
@@ -390,8 +367,8 @@ impl asynchronous_codec::Encoder for Codec {
         item.command.encode(&mut buf)?;
 
         // Payload command frame
-        if let Some(payload) = &item.payload {
-            buf.put_u16(0x0e01);
+        if let Some(payload) = &payload {
+            buf.put_u16(CHECKSUM_MAGIC);
 
             let crc_offset = buf.len();
             buf.put_u32(0); // NOTE: Checksum (CRC32c). Overrwritten later to avoid copying.
@@ -444,33 +421,7 @@ impl asynchronous_codec::Decoder for Codec {
                     let command = BaseCommand::decode(command_frame.command)?;
 
                     let payload = if !buf.is_empty() {
-                        let (buf, payload_frame) = payload_frame(buf).map_err(|err| {
-                            ConnectionError::Decoding(format!(
-                                "Error decoding payload frame: {err:?}"
-                            ))
-                        })?;
-
-                        let metadata = Metadata::decode(payload_frame.metadata)?;
-
-                        //computing crc from metadata using the CRC_CASTAGNOLI checksum
-                        let mut reconstructed_crc_data = Vec::new();
-                        reconstructed_crc_data.put_u32(payload_frame.metadata_size);
-                        reconstructed_crc_data.extend_from_slice(payload_frame.metadata);
-                        reconstructed_crc_data.extend_from_slice(buf);
-
-                        let computed_crc_32 = CRC_CASTAGNOLI.checksum(&reconstructed_crc_data);
-
-                        let checksum32 = payload_frame.checksum;
-                        if checksum32 == computed_crc_32 {
-                            Some(Payload {
-                                metadata,
-                                data: buf.to_vec(),
-                            })
-                        } else {
-                            return Err(ConnectionError::Decoding(
-                                "Checksum mismatch, invalid payload".to_string(),
-                            ));
-                        }
+                        Some(decode_payload(&command, buf)?)
                     } else {
                         None
                     };
@@ -497,6 +448,48 @@ pub struct Payload {
     pub data: Vec<u8>,
 }
 
+/// What is left of the payload of a message with a wrong checksum
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DamagedPayload {
+    /// The flow permits that the broker took for the message: one for each message of a batch. This
+    /// is 1 if the number of messages is damaged too, as far as the client can tell.
+    pub permits: u32,
+}
+
+impl DamagedPayload {
+    fn new(metadata: &[u8], data: &[u8]) -> Self {
+        let permits = BatchMetadata::decode(metadata).ok().and_then(|metadata| {
+            let permits = u32::try_from(metadata.num_messages_in_batch?).ok()?;
+            // Each message of a batch starts with 4 bytes for a size. The broker has this limit too,
+            // for example in Pulsar 5.0.2. Without it, one damaged bit could ask for millions of
+            // messages.
+            let batch_size = data.len().max(metadata.uncompressed_size() as usize);
+            (1..=batch_size / 4)
+                .contains(&(permits as usize))
+                .then_some(permits)
+        });
+        DamagedPayload {
+            permits: permits.unwrap_or(1),
+        }
+    }
+}
+
+/// The fields of the metadata that tell the permits. All fields together fail to decode if one of
+/// the texts is damaged, because it is no longer UTF-8.
+#[derive(Clone, PartialEq, ImplProtobuf)]
+struct BatchMetadata {
+    #[prost(uint32, optional, tag = "9")]
+    uncompressed_size: Option<u32>,
+    #[prost(int32, optional, tag = "11")]
+    num_messages_in_batch: Option<i32>,
+}
+
+impl From<DamagedPayload> for ConnectionError {
+    fn from(_: DamagedPayload) -> Self {
+        ConnectionError::Decoding("Checksum mismatch, invalid payload".to_string())
+    }
+}
+
 struct CommandFrame<'a> {
     #[allow(dead_code)]
     total_size: u32,
@@ -521,32 +514,56 @@ fn command_frame<'a>(i: &'a [u8]) -> IResult<&'a [u8], CommandFrame<'a>> {
     ))
 }
 
-struct PayloadFrame<'a> {
-    #[allow(dead_code)]
-    magic_number: u16,
-    #[allow(dead_code)]
-    checksum: u32,
-    #[allow(dead_code)]
-    metadata_size: u32,
-    metadata: &'a [u8],
-}
-
+/// Returns what the checksum covers, the magic number and the checksum.
 #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-fn payload_frame<'a>(i: &'a [u8]) -> IResult<&'a [u8], PayloadFrame<'a>> {
+fn checksum_frame(i: &[u8]) -> IResult<&[u8], (u16, u32)> {
     let (i, magic_number) = be_u16(i)?;
     let (i, checksum) = be_u32(i)?;
-    let (i, metadata_size) = be_u32(i)?;
-    let (i, metadata) = take(metadata_size)(i)?;
 
-    Ok((
-        i,
-        PayloadFrame {
-            magic_number,
-            checksum,
-            metadata_size,
-            metadata,
-        },
-    ))
+    Ok((i, (magic_number, checksum)))
+}
+
+/// Returns the data and the metadata of a payload.
+#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+fn metadata_frame(i: &[u8]) -> IResult<&[u8], &[u8]> {
+    let (i, metadata_size) = be_u32(i)?;
+    take(metadata_size)(i)
+}
+
+/// Decodes what follows the command in a frame.
+///
+/// Only a message for a consumer can be damaged without an error: the consumer acks it, and the
+/// connection goes on. An error ends the connection.
+#[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+fn decode_payload(
+    command: &BaseCommand,
+    frame: &[u8],
+) -> Result<Result<Payload, DamagedPayload>, ConnectionError> {
+    let decoding_error =
+        |err| ConnectionError::Decoding(format!("Error decoding payload frame: {err:?}"));
+    let (checked, (magic_number, checksum)) = checksum_frame(frame).map_err(decoding_error)?;
+    if magic_number != CHECKSUM_MAGIC {
+        // a producer can leave the checksum out, so this does not tell that the message is damaged
+        return Err(ConnectionError::Decoding(
+            "Payload without a checksum".to_string(),
+        ));
+    }
+
+    let payload = metadata_frame(checked);
+    if CRC_CASTAGNOLI.checksum(checked) == checksum {
+        let (data, metadata) = payload.map_err(decoding_error)?;
+        return Ok(Ok(Payload {
+            metadata: Metadata::decode(metadata)?,
+            data: data.to_vec(),
+        }));
+    }
+    // the size of the metadata can be damaged too
+    let (data, metadata) = payload.unwrap_or_default();
+    let damaged = DamagedPayload::new(metadata, data);
+    if command.message.is_none() {
+        return Err(damaged.into());
+    }
+    Ok(Err(damaged))
 }
 
 pub(crate) struct BatchedMessage {
@@ -638,11 +655,16 @@ mod tests {
     use bytes::BytesMut;
     use tokio_util::codec::{Decoder, Encoder};
 
+    use super::CRC_CASTAGNOLI;
     use crate::{
         connection::RequestKey,
+        error::ConnectionError,
         message::{
-            proto::{BaseCommand, CommandSendError, ServerError},
-            Codec, Message,
+            proto::{
+                BaseCommand, CommandMessage, CommandSend, CommandSendError, CompressionType,
+                ServerError,
+            },
+            Codec, DamagedPayload, Message, Metadata, Payload,
         },
     };
 
@@ -712,7 +734,7 @@ mod tests {
         }
 
         {
-            let payload = message.payload.as_ref().unwrap();
+            let payload = message.payload.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(payload.metadata.producer_name, "standalone-0-3");
             assert_eq!(payload.metadata.sequence_id, 8);
             assert_eq!(payload.metadata.publish_time, 1533850624062);
@@ -721,5 +743,141 @@ mod tests {
         let mut output = BytesMut::with_capacity(65);
         Codec.encode(message, &mut output).unwrap();
         assert_eq!(&output, input);
+    }
+
+    /// A message for a consumer, and the place of its payload.
+    fn message_for_a_consumer(metadata: Metadata, data: &[u8]) -> (BytesMut, usize) {
+        let command = BaseCommand {
+            message: Some(CommandMessage::default()),
+            ..Default::default()
+        };
+        let without_payload = Message {
+            command: command.clone(),
+            payload: None,
+        };
+        let mut frame = BytesMut::new();
+        Codec.encode(without_payload, &mut frame).unwrap();
+        let payload_offset = frame.len();
+
+        let data = data.to_vec();
+        let payload = Some(Ok(Payload { metadata, data }));
+        let mut frame = BytesMut::new();
+        Codec
+            .encode(Message { command, payload }, &mut frame)
+            .unwrap();
+        (frame, payload_offset)
+    }
+
+    /// Decodes a frame, and makes sure that the codecs of both runtimes do the same.
+    fn decode(frames: &mut BytesMut) -> Result<Option<Message>, ConnectionError> {
+        #[cfg(any(
+            feature = "async-std-runtime",
+            feature = "async-std-rustls-runtime-aws-lc-rs",
+            feature = "async-std-rustls-runtime-ring"
+        ))]
+        let (async_std, async_std_rest) = {
+            let mut frames = frames.clone();
+            let decoded = asynchronous_codec::Decoder::decode(&mut Codec, &mut frames);
+            (format!("{decoded:?}"), frames)
+        };
+        let decoded = Codec.decode(frames);
+        #[cfg(any(
+            feature = "async-std-runtime",
+            feature = "async-std-rustls-runtime-aws-lc-rs",
+            feature = "async-std-rustls-runtime-ring"
+        ))]
+        assert_eq!(
+            (async_std, async_std_rest),
+            (format!("{decoded:?}"), frames.clone())
+        );
+        decoded
+    }
+
+    #[test]
+    fn a_wrong_checksum_does_not_hide_the_permits_of_the_message() {
+        let batch = |count| Metadata {
+            producer_name: "producer".to_string(),
+            num_messages_in_batch: Some(count),
+            ..Default::default()
+        };
+        let compressed = |count, uncompressed_size| Metadata {
+            compression: Some(CompressionType::Zstd as i32),
+            uncompressed_size: Some(uncompressed_size),
+            ..batch(count)
+        };
+        // in the payload: 2 bytes for the magic number, 4 for the checksum, 4 for the size of the
+        // metadata, and the metadata, which starts with the name of the producer
+        const CHECKSUM: usize = 2;
+        const METADATA_SIZE: usize = 6;
+        const PRODUCER_NAME_LENGTH: usize = 11;
+        const PRODUCER_NAME: usize = 12;
+        for (metadata, damaged_byte, permits) in [
+            (Metadata::default(), CHECKSUM, 1),
+            (batch(3), CHECKSUM, 3),
+            // the metadata is damaged too
+            (batch(3), METADATA_SIZE, 1),
+            (batch(3), PRODUCER_NAME_LENGTH, 1),
+            // the name of the producer is no longer UTF-8
+            (batch(3), PRODUCER_NAME, 3),
+            // more messages than fit in the 12 bytes of data
+            (batch(4), CHECKSUM, 1),
+            (batch(i32::MAX), CHECKSUM, 1),
+            (batch(0), CHECKSUM, 1),
+            (batch(-3), CHECKSUM, 1),
+            (compressed(100, 400), CHECKSUM, 100),
+            (compressed(101, 400), CHECKSUM, 1),
+        ] {
+            let case = format!("{metadata:?} with a damaged byte {damaged_byte}");
+            let (mut frames, payload) = message_for_a_consumer(metadata, &[0; 12]);
+            frames[payload + damaged_byte] ^= 0xff;
+            let (next, _) = message_for_a_consumer(batch(1), b"next");
+            frames.extend_from_slice(&next);
+
+            let damaged = decode(&mut frames).unwrap().unwrap();
+            assert!(damaged.command.message.is_some(), "{case}");
+            let payload = damaged.payload.unwrap().unwrap_err();
+            assert_eq!(payload, DamagedPayload { permits }, "{case}");
+            let next = decode(&mut frames).unwrap().unwrap();
+            assert_eq!(next.payload.unwrap().unwrap().data, b"next", "{case}");
+            assert!(frames.is_empty(), "{case}");
+        }
+    }
+
+    /// An ack would lose an intact message.
+    #[test]
+    fn a_message_with_a_right_or_without_a_checksum_is_not_damaged() {
+        let (frame, payload) = message_for_a_consumer(Metadata::default(), b"data");
+
+        // the metadata cannot be decoded, but it is what the producer sent
+        let mut unknown = frame.clone();
+        unknown[payload + 10] ^= 0xff;
+        let checksum = CRC_CASTAGNOLI.checksum(&unknown[payload + 6..]);
+        unknown[payload + 2..payload + 6].copy_from_slice(&checksum.to_be_bytes());
+        assert!(decode(&mut unknown).is_err());
+
+        let mut without_checksum = BytesMut::from(&frame[..payload]);
+        without_checksum.extend_from_slice(&frame[payload + 6..]);
+        let size = without_checksum.len() as u32 - 4;
+        without_checksum[..4].copy_from_slice(&size.to_be_bytes());
+        assert!(decode(&mut without_checksum).is_err());
+    }
+
+    /// Nobody can ack it, and nobody would notice that it is missing.
+    #[test]
+    fn a_wrong_checksum_is_an_error_if_no_consumer_gets_the_payload() {
+        let mut frame = BytesMut::new();
+        let message = Message {
+            command: BaseCommand {
+                send: Some(CommandSend::default()),
+                ..Default::default()
+            },
+            payload: Some(Ok(Payload {
+                metadata: Metadata::default(),
+                data: b"data".to_vec(),
+            })),
+        };
+        Codec.encode(message, &mut frame).unwrap();
+        *frame.last_mut().unwrap() ^= 1;
+        assert!(decode(&mut frame).is_err());
     }
 }

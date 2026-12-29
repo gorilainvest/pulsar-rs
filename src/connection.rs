@@ -30,7 +30,7 @@ use crate::{
     error::{AuthenticationError, ConnectionError, SharedError},
     executor::{Executor, ExecutorKind},
     message::{
-        proto::{self, command_subscribe::SubType},
+        proto::{self, command_ack::ValidationError, command_subscribe::SubType},
         BaseCommand, Codec, Message,
     },
     producer::{self, ProducerOptions},
@@ -448,7 +448,7 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     /// Refuses a message above the limit of the broker, as the Java client does. The broker accepts
     /// a little more, and then closes the connection, so all other requests on it fail too.
     fn check_size(&self, message: &Message) -> Result<(), ConnectionError> {
-        let (Some(max_message_size), Some(payload)) = (self.max_message_size, &message.payload)
+        let (Some(max_message_size), Some(Ok(payload))) = (self.max_message_size, &message.payload)
         else {
             return Ok(());
         };
@@ -779,10 +779,16 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         consumer_id: u64,
         message_ids: Vec<proto::MessageIdData>,
         cumulative: bool,
+        validation_error: Option<ValidationError>,
     ) -> Result<(), ConnectionError> {
         self.ensure_alive()?;
         self.control_tx
-            .send(messages::ack(consumer_id, message_ids, cumulative))
+            .send(messages::ack(
+                consumer_id,
+                message_ids,
+                cumulative,
+                validation_error,
+            ))
             .await?;
         Ok(())
     }
@@ -1828,7 +1834,7 @@ pub(crate) mod messages {
                 }),
                 ..Default::default()
             },
-            payload: Some(Payload {
+            payload: Some(Ok(Payload {
                 metadata: proto::MessageMetadata {
                     producer_name,
                     sequence_id,
@@ -1851,7 +1857,7 @@ pub(crate) mod messages {
                     ..Default::default()
                 },
                 data: message.payload,
-            }),
+            })),
         }
     }
 
@@ -1995,6 +2001,7 @@ pub(crate) mod messages {
         consumer_id: u64,
         message_id: Vec<proto::MessageIdData>,
         cumulative: bool,
+        validation_error: Option<proto::command_ack::ValidationError>,
     ) -> Message {
         Message {
             command: proto::BaseCommand {
@@ -2007,7 +2014,7 @@ pub(crate) mod messages {
                         proto::command_ack::AckType::Individual as i32
                     },
                     message_id,
-                    validation_error: None,
+                    validation_error: validation_error.map(|error| error as i32),
                     properties: Vec::new(),
                     ..Default::default()
                 }),
