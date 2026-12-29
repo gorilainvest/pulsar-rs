@@ -4850,10 +4850,10 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn a_consumer_stops_with_the_reason_when_the_broker_refuses_its_login() {
+    async fn a_consumer_stops_with_the_reason_if_its_login_is_refused_too_often() {
         use crate::{error::ServiceDiscoveryError, proto::ServerError, test_utils::Answer};
 
-        let (mut consumer, broker) = reconnecting_consumer(None, |_, _| {
+        let (mut consumer, broker) = reconnecting_consumer(Some(2), |_, _| {
             Answer::Bytes(crate::test_utils::refusal(
                 0,
                 ServerError::AuthenticationError,
@@ -4870,7 +4870,67 @@ mod tests {
             ))) => {}
             other => panic!("expected the answer of the broker, got {other:?}"),
         }
-        assert_eq!(reconnections(&broker), 1);
+        assert_eq!(reconnections(&broker), 3);
+    }
+
+    /// The login worked before, so the login server or the broker can have a short problem. As
+    /// `testConsumerReconnect` of the Java client, but with a refusal of the login and of the lookup.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_goes_on_after_a_refused_login() {
+        use std::sync::atomic::Ordering;
+
+        use crate::{
+            proto::{command_lookup_topic_response::LookupType, ServerError},
+            test_utils::{encode, lookup_answer, refusal, Answer},
+        };
+
+        const REFUSED: std::ops::Range<usize> = 1..4;
+        for (login_error, lookup_error) in [
+            (
+                ServerError::AuthenticationError,
+                ServerError::AuthenticationError,
+            ),
+            (
+                ServerError::AuthorizationError,
+                ServerError::AuthorizationError,
+            ),
+            // too many connections, and any error without a number of its own
+            (ServerError::NotAllowedError, ServerError::UnknownError),
+        ] {
+            let lookups = std::sync::atomic::AtomicUsize::new(0);
+            let (mut consumer, broker) = reconnecting_consumer(None, move |connection, command| {
+                if REFUSED.contains(&connection) {
+                    return Answer::Bytes(refusal(0, login_error));
+                }
+                match &command.lookup_topic {
+                    Some(lookup) if lookups.fetch_add(1, Ordering::Relaxed) < 2 => {
+                        let mut answer =
+                            lookup_answer(lookup.request_id, LookupType::Failed, "", false);
+                        let response = answer.command.lookup_topic_response.as_mut().unwrap();
+                        response.error = Some(lookup_error as i32);
+                        Answer::Bytes(encode(answer))
+                    }
+                    _ => Answer::Usual,
+                }
+            })
+            .await;
+            let flows_again = async {
+                while broker.commands(|c| c.flow).len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                next = consumer.next() => {
+                    panic!("{login_error:?}: the consumer stopped: {:?}", next.map(|m| m.err()))
+                }
+                flow = tokio::time::timeout(RECOVERY_TIMEOUT, flows_again) => flow.unwrap(),
+            }
+        }
     }
 
     /// The usual answers, but no broker has the topic yet, so a lookup goes on without an end.
@@ -5042,6 +5102,9 @@ mod tests {
             ServerError::MetadataError,
             ServerError::PersistenceError,
             ServerError::TooManyRequests,
+            ServerError::UnknownError,
+            ServerError::AuthorizationError,
+            ServerError::NotAllowedError,
         ] {
             let refusals = AtomicUsize::new(0);
             let (mut consumer, broker) =

@@ -2574,8 +2574,10 @@ mod tests {
         let full = || answer(ServerError::NotAllowedError);
         assert!(reason(vec![full(), down()]).establish_retryable());
         assert!(reason(vec![down(), full()]).establish_retryable());
-        assert!(reason(vec![full(), ConnectionError::Disconnected]).is_temporary());
-        assert!(!reason(vec![full(), full()]).is_temporary());
+        assert!(reason(vec![full(), full()]).is_temporary());
+        let old = || answer(ServerError::UnsupportedVersionError);
+        assert!(reason(vec![old(), ConnectionError::Disconnected]).is_temporary());
+        assert!(!reason(vec![old(), old()]).is_temporary());
         for refusal in [
             ServerError::AuthenticationError,
             ServerError::AuthorizationError,
