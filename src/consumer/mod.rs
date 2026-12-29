@@ -2510,8 +2510,8 @@ mod tests {
     }
 
     /// The damage is in the size of the metadata, so the client cannot tell how many permits the
-    /// batch used. It is larger than what was left of the window, so the broker sends nothing until
-    /// it gets enough new ones.
+    /// batch used. If the batch is larger than what was left of the window, the broker sends nothing
+    /// until it gets enough new ones.
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
@@ -2521,12 +2521,43 @@ mod tests {
     async fn a_damaged_batch_of_unknown_size_does_not_stop_the_consumer() {
         use crate::test_utils::{Answer, FakeBroker};
 
-        let case = |topic: &'static str, durable: bool, subscriptions: usize| async move {
+        /// What the broker does when the consumer asks for its permits
+        #[derive(Clone, Copy, Debug)]
+        enum Stats {
+            Permits,
+            Error,
+            CloseConnection,
+        }
+        let case = |topic: &'static str, durable, batch_size: i32, stats, flows: [u32; 2]| async move {
             const DAMAGED: u64 = 6;
             // the permits and the next entry
             let state = std::sync::Mutex::new((0, 1));
             let broker = FakeBroker::start(move |_, command| {
                 let (permits, entry_id) = &mut *state.lock().unwrap();
+                if let Some(request) = &command.consumer_stats {
+                    let mut answer = proto::CommandConsumerStatsResponse {
+                        request_id: request.request_id,
+                        ..Default::default()
+                    };
+                    match stats {
+                        Stats::Permits => {
+                            answer.available_permits = Some(i64::from(*permits) as u64);
+                        }
+                        Stats::Error => {
+                            answer.error_code = Some(proto::ServerError::UnknownError as i32);
+                        }
+                        Stats::CloseConnection => return Answer::CloseConnection,
+                    }
+                    let command = proto::BaseCommand {
+                        r#type: proto::base_command::Type::ConsumerStatsResponse as i32,
+                        consumer_stats_response: Some(answer),
+                        ..Default::default()
+                    };
+                    return Answer::Bytes(crate::test_utils::encode(crate::message::Message {
+                        command,
+                        payload: None,
+                    }));
+                }
                 if command.subscribe.is_some() {
                     // a new subscription starts without permits
                     *permits = 0;
@@ -2537,7 +2568,7 @@ mod tests {
                 *permits += flow.message_permits as i32;
                 let mut answer = Vec::new();
                 while *permits > 0 {
-                    let batch_size = (*entry_id == DAMAGED).then_some(10);
+                    let batch_size = (*entry_id == DAMAGED).then_some(batch_size);
                     let mut bytes = entry_on_the_wire(flow.consumer_id, *entry_id, batch_size);
                     if batch_size.is_some() {
                         // 4 bytes for the total size, 4 for the size of the command, and the
@@ -2562,7 +2593,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let case = format!("{topic}, durable: {durable}");
+            let case = format!("{topic}, durable: {durable}, batch of {batch_size}, {stats:?}");
             let mut last = 0;
             // more than one window after the batch
             while last < 20 {
@@ -2573,14 +2604,32 @@ mod tests {
             let acks = broker.commands(|c| Some(c.ack.as_ref()?.message_id[0].entry_id));
             assert_eq!(acks, [(0, DAMAGED)], "{case}");
             let subscribed = broker.commands(|c| c.subscribe.clone()).len();
-            assert_eq!(subscribed, subscriptions, "{case}");
+            let asked = broker.commands(|c| c.consumer_stats).len();
+            let counts = match stats {
+                // it subscribes again without a question
+                Stats::Permits if durable && !topic.starts_with("non-persistent") => (2, 0),
+                Stats::Permits | Stats::Error => (1, 1),
+                Stats::CloseConnection => (2, 1),
+            };
+            assert_eq!((subscribed, asked), counts, "{case}");
+            let permits = broker.commands(|c| Some(c.flow.as_ref()?.message_permits));
+            let permits = permits.into_iter().map(|(_, permits)| permits).take(2);
+            assert_eq!(permits.collect::<Vec<_>>(), flows, "{case}");
         };
+        let non_persistent = "non-persistent://public/default/topic";
         futures::join!(
-            case("topic", true, 2),
-            // a reader would start at its first position again, and maybe get the same batch
-            case("topic", false, 1),
+            // a full window for the new subscription
+            case("topic", true, 30, Stats::Permits, [10, 10]),
+            // A reader would start at its first position again, and maybe get the same batch. The
+            // broker has 10 - 5 - 30 permits.
+            case("topic", false, 30, Stats::Permits, [10, 35]),
             // the broker does not store the messages that come before the new subscription
-            case("non-persistent://public/default/topic", true, 1),
+            case(non_persistent, true, 30, Stats::Permits, [10, 35]),
+            // the broker has no permits, and three messages wait in the client
+            case("topic", false, 2, Stats::Permits, [10, 7]),
+            // 5 for the messages, 1 and 10 for the batch
+            case("topic", false, 10, Stats::Error, [10, 16]),
+            case("topic", false, 30, Stats::CloseConnection, [10, 10]),
         );
     }
 
