@@ -2424,6 +2424,27 @@ mod tests {
         assert_eq!(acks(), [(0, (1, Some(mismatch)))]);
     }
 
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn message_command(consumer_id: u64, entry_id: u64) -> proto::BaseCommand {
+        proto::BaseCommand {
+            r#type: proto::base_command::Type::Message as i32,
+            message: Some(proto::CommandMessage {
+                consumer_id,
+                message_id: MessageIdData {
+                    ledger_id: 1,
+                    entry_id,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
     /// The bytes of a message for a consumer. The data is the number of its entry, once for each
     /// message of a batch.
     #[cfg(any(
@@ -2434,19 +2455,7 @@ mod tests {
     fn entry_on_the_wire(consumer_id: u64, entry_id: u64, batch_size: Option<i32>) -> Vec<u8> {
         let number = serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap();
         crate::test_utils::encode(crate::message::Message {
-            command: proto::BaseCommand {
-                r#type: proto::base_command::Type::Message as i32,
-                message: Some(proto::CommandMessage {
-                    consumer_id,
-                    message_id: MessageIdData {
-                        ledger_id: 1,
-                        entry_id,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            command: message_command(consumer_id, entry_id),
             payload: Some(Ok(Payload {
                 metadata: proto::MessageMetadata {
                     num_messages_in_batch: batch_size,
@@ -2688,6 +2697,85 @@ mod tests {
             acks,
             [(0, (1, None)), (0, (2, Some(mismatch))), (0, (3, None))]
         );
+    }
+
+    /// Producers in other languages can send any bytes as a key or a property. The checksum is
+    /// right, so the application must get the message, and the ones after it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_key_or_a_property_that_is_not_utf8_does_not_stop_the_consumer() {
+        use crate::{
+            message::{proto::SingleMessageMetadata, BatchedMessage},
+            test_utils::{Answer, FakeBroker},
+        };
+
+        // whether the message is in a batch, its key and the value of its property
+        const MESSAGES: [(bool, &str, &str); 5] = [
+            (false, "TEXT", "value"),
+            (false, "key", "TEXT"),
+            (true, "TEXT", "value"),
+            (true, "key", "TEXT"),
+            (false, "key", "value"),
+        ];
+        let entry = |consumer_id, entry_id: usize| {
+            let (in_batch, key, value) = MESSAGES[entry_id];
+            let mut metadata = proto::MessageMetadata {
+                partition_key: Some(key.to_string()),
+                properties: vec![proto::KeyValue {
+                    key: "property".to_string(),
+                    value: value.to_string(),
+                }],
+                ..Default::default()
+            };
+            let mut data = b"data".to_vec();
+            if in_batch {
+                let message = BatchedMessage {
+                    metadata: SingleMessageMetadata {
+                        partition_key: metadata.partition_key.take(),
+                        properties: std::mem::take(&mut metadata.properties),
+                        payload_size: data.len() as i32,
+                        ..Default::default()
+                    },
+                    payload: std::mem::take(&mut data),
+                };
+                message.serialize(&mut data);
+                metadata.num_messages_in_batch = Some(1);
+            }
+            crate::test_utils::encode_with_invalid_texts(crate::message::Message {
+                command: message_command(consumer_id, entry_id as u64),
+                payload: Some(Ok(Payload { metadata, data })),
+            })
+        };
+        let broker = FakeBroker::start(move |_, command| match &command.flow {
+            Some(flow) => {
+                let entries = (0..MESSAGES.len()).map(|entry_id| entry(flow.consumer_id, entry_id));
+                Answer::Bytes(entries.collect::<Vec<_>>().concat())
+            }
+            None => Answer::Usual,
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut consumer: Consumer<String, _> = batch_consumer(&client, "topic", SubType::Shared)
+            .build()
+            .await
+            .unwrap();
+
+        for case in MESSAGES {
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            let msg = msg.unwrap_or_else(|e| panic!("{case:?}: {e}"));
+            let (_, key, value) = case;
+            let received = |text: &str| text.replace("TEXT", "T\u{fffd}XT");
+            assert_eq!(msg.key(), Some(received(key)), "{case:?}");
+            let properties = &msg.metadata().properties;
+            assert_eq!(properties[0].value, received(value), "{case:?}");
+            assert_eq!(msg.deserialize().unwrap(), "data", "{case:?}");
+        }
+        assert_eq!(broker.commands(|c| c.connect.clone()).len(), 1);
     }
 
     /// A compacted topic with a batch of which messages 1, 2 and 3 are left, and a batch with
