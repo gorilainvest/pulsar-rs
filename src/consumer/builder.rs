@@ -210,7 +210,7 @@ impl<Exe: Executor> ConsumerBuilder<Exe> {
     /// `Duration::ZERO` is valid and requests immediate redelivery. Repeated calls are
     /// last-call-wins.
     ///
-    /// The configured fixed delay is used for ID-only [`Self::nack_with_id`] calls, which carry no
+    /// The configured fixed delay is used for ID-only [`Consumer::nack_with_id`] calls, which carry no
     /// redelivery count. It is also used as the delay for message-based [`Consumer::nack`] calls
     /// when no backoff policy has been configured.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

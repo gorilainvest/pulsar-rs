@@ -1045,6 +1045,15 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+    #[cfg_attr(
+        not(any(
+            feature = "lz4",
+            feature = "flate2",
+            feature = "zstd",
+            feature = "snap"
+        )),
+        allow(unused_mut)
+    )]
     async fn process_payload(
         &mut self,
         message: CommandMessage,
@@ -1442,13 +1451,13 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         format!(
             "[{id} - {subscription}{name}: {topic}]",
             id = self.id,
-            subscription = &self.subscription,
+            subscription = self.subscription,
             name = self
                 .name
                 .as_ref()
                 .map(|s| format!("({s})"))
                 .unwrap_or_default(),
-            topic = &self.topic
+            topic = self.topic
         )
     }
 

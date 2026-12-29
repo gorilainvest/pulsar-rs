@@ -278,9 +278,9 @@ impl OAuth2Authentication {
                 let metadata = ProviderMetadata::discover(&self.params.issuer_url, &client).await?;
                 if let Some(token_endpoint) = metadata.token_endpoint {
                     self.token_url = Some(token_endpoint.clone());
-                    return Ok(token_endpoint);
+                    Ok(token_endpoint)
                 } else {
-                    return Err(Box::from("token url not exists"));
+                    Err(Box::from("token url not exists"))
                 }
             }
         }
