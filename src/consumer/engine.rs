@@ -32,7 +32,7 @@ use crate::{
     error::{ConnectionError, ConsumerError, ProducerError},
     message::{
         proto::{command_ack::ValidationError, command_subscribe::SubType, MessageIdData},
-        Message as RawMessage,
+        DamagedPayload, Message as RawMessage,
     },
     producer::{Message, Producer},
     proto,
@@ -51,7 +51,7 @@ const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
 fn permits_used(message: &RawMessage) -> i64 {
     match &message.payload {
         Some(Ok(payload)) => payload.metadata.num_messages_in_batch.unwrap_or(1) as i64,
-        Some(Err(damaged)) => damaged.permits as i64,
+        Some(Err(damaged)) => damaged.permits.unwrap_or(1) as i64,
         None => 1,
     }
 }
@@ -231,8 +231,8 @@ pub struct ConsumerEngine<Exe: Executor> {
     negative_ack_due_event_pending: Arc<AtomicBool>,
     /// acks (id, cumulative) that could not be sent, re-sent after the next reconnection
     pending_acks: Vec<(MessageIdData, bool)>,
-    /// the broker closed the consumer: reconnect at the next loop iteration, where a failure
-    /// stops the engine
+    /// the broker closed the consumer, or its permits are not known: reconnect at the next loop
+    /// iteration, where a failure stops the engine
     reconnect_requested: bool,
     dead_letter_policy: Option<DeadLetterPolicy>,
     /// created for the first dead letter
@@ -861,7 +861,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     /// Acks an entry with a wrong checksum, as the other clients do, or the broker could send the
     /// same bytes again and again. The subscription loses the message, or the whole batch.
-    async fn discard_damaged(&mut self, entry_id: MessageIdData) {
+    async fn discard_damaged(&mut self, entry_id: MessageIdData, damaged: DamagedPayload) {
         error!(
             "Wrong checksum in message {}:{}:{}, the application of consumer {} does not get it",
             entry_id.ledger_id,
@@ -883,6 +883,25 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             // the connection is dead: not in `pending_acks`, for the same reason
             error!("ack error: {:?}", e);
         }
+        if damaged.permits.is_none() {
+            // the broker can be without permits
+            if self.new_subscription_goes_on() {
+                // only this sets them right
+                self.reconnect_requested = true;
+            } else {
+                // Count the batch as a full window. This can ask for too many permits, but then the
+                // consumer only holds more messages.
+                self.remaining_messages -= self.batch_size as i64;
+            }
+        }
+    }
+
+    /// Whether the broker sends everything again that is not acked, after a new subscription. But
+    /// the one of a reader starts at its first position again, which can be after the messages that
+    /// the application did not get yet. And the broker does not store the messages of a
+    /// non-persistent topic.
+    fn new_subscription_goes_on(&self) -> bool {
+        self.options.durable != Some(false) && !self.topic.starts_with("non-persistent://")
     }
 
     /// Records that a message is done, and returns the id to ack on the broker, if any.
@@ -1000,9 +1019,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         message: Some(message),
                         ..
                     },
-                payload: Some(Err(_)),
+                payload: Some(Err(damaged)),
             } => {
-                self.discard_damaged(message.message_id).await;
+                self.discard_damaged(message.message_id, damaged).await;
             }
             RawMessage {
                 command: BaseCommand {
@@ -1386,11 +1405,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         let broker_address = self.client.lookup_topic(&self.topic).await?;
 
-        // The broker sends everything again that is not acked. But the new subscription of a reader
-        // starts at its first position again, which can be after the messages that the application
-        // did not get yet. And the broker does not store the messages of a non-persistent topic.
-        let sent_again =
-            self.options.durable != Some(false) && !self.topic.starts_with("non-persistent://");
+        let sent_again = self.new_subscription_goes_on();
         if sent_again {
             // Only now, so that the application can go on with its messages while no broker has the
             // topic. But before the subscription, or it gets some of them now and then again.
@@ -1781,7 +1796,7 @@ mod tests {
     ))]
     fn damaged_batch(entry_id: u64) -> RawMessage {
         let mut batch = batch_of_three(entry_id);
-        batch.payload = Some(Err(crate::message::DamagedPayload { permits: 3 }));
+        batch.payload = Some(Err(crate::message::DamagedPayload { permits: Some(3) }));
         batch
     }
 
