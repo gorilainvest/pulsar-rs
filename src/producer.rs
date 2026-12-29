@@ -1177,7 +1177,8 @@ impl<Exe: Executor> ProducerConnection<Exe> {
         // shortcut: fixed delay, use an exponential backoff if that is not enough
         let mut pause = Duration::from_millis(100);
         if state.login_refused {
-            // the application can go on sending, and many refused logins can lock the account
+            // the producer tries until its messages time out, and many refused logins can lock the
+            // account
             pause = pause.max(self.client.operation_retry_options.retry_delay);
         }
         self.client.executor.delay(pause).await;
@@ -1370,22 +1371,25 @@ fn expired() -> Error {
     .into()
 }
 
+/// Also if the broker accepts the login, but refuses the lookup.
 fn is_refused_login(error: &Error) -> bool {
+    use proto::ServerError as E;
     match error {
         Error::Connection(e)
         | Error::Producer(ProducerError::Connection(e))
         | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => e.is_refused_login(),
+        Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => {
+            matches!(kind, Some(E::AuthenticationError | E::AuthorizationError))
+        }
         _ => false,
     }
 }
 
 /// Errors after which another attempt most likely fails too, so the pending messages fail at once
-/// with the reason.
+/// with the reason. A refused login is not one of them: the login worked before, and the login server
+/// or the broker can refuse it for a short time.
 fn is_permanent(error: &Error) -> bool {
     use proto::ServerError as E;
-    if is_refused_login(error) {
-        return true;
-    }
     let kind = match error {
         Error::Producer(ProducerError::Closed) => return true,
         Error::Connection(ConnectionError::PulsarError(kind, _))
@@ -1398,8 +1402,6 @@ fn is_permanent(error: &Error) -> bool {
         Some(
             E::TopicNotFound
                 | E::TopicTerminatedError
-                | E::AuthenticationError
-                | E::AuthorizationError
                 | E::ProducerFenced
                 | E::IncompatibleSchema
                 | E::NotAllowedError
@@ -3188,21 +3190,97 @@ pub(crate) mod tests {
     /// Many attempts with a wrong password can lock the account.
     #[tokio::test]
     async fn a_producer_does_not_log_in_again_and_again_after_a_refusal() {
+        use crate::{
+            message::proto::{command_lookup_topic_response::LookupType, ServerError},
+            test_utils::{encode, lookup_answer, refusal, Answer, FakeBroker},
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Refused {
+            Login,
+            Lookup,
+            Producer,
+        }
+        let attempts = |refused| async move {
+            let broker = FakeBroker::start(move |connection, command| {
+                if connection == 0 {
+                    return match command.send {
+                        Some(_) => Answer::CloseConnection,
+                        None => Answer::Usual,
+                    };
+                }
+                match (refused, &command.lookup_topic, &command.producer) {
+                    (Refused::Login, ..) => {
+                        Answer::Bytes(refusal(0, ServerError::AuthenticationError))
+                    }
+                    (Refused::Lookup, Some(lookup), _) => {
+                        let mut answer =
+                            lookup_answer(lookup.request_id, LookupType::Failed, "", false);
+                        let response = answer.command.lookup_topic_response.as_mut().unwrap();
+                        response.error = Some(ServerError::AuthorizationError as i32);
+                        Answer::Bytes(encode(answer))
+                    }
+                    (Refused::Producer, _, Some(producer)) => Answer::Bytes(refusal(
+                        producer.request_id,
+                        ServerError::AuthorizationError,
+                    )),
+                    _ => Answer::Usual,
+                }
+            })
+            .await;
+            let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+                .with_operation_retry_options(crate::OperationRetryOptions {
+                    retry_delay: Duration::from_secs(1),
+                    operation_timeout: Duration::from_secs(3),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+
+            let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
+            let error = sent.unwrap_err();
+            assert!(is_timeout(&error), "{refused:?}: {error:?}");
+            // without those of the first connection
+            let mut attempts = match refused {
+                Refused::Login => broker.commands(|c| c.connect.as_ref().map(|_| ())),
+                Refused::Lookup => broker.commands(|c| c.lookup_topic.as_ref().map(|_| ())),
+                Refused::Producer => broker.commands(|c| c.producer.as_ref().map(|_| ())),
+            };
+            attempts.retain(|(connection, _)| *connection > 0);
+            // at most one each second
+            let attempts = attempts.len();
+            assert!(
+                (2..=4).contains(&attempts),
+                "{refused:?}: {attempts} in 3 s"
+            );
+        };
+        futures::join!(
+            attempts(Refused::Login),
+            attempts(Refused::Lookup),
+            attempts(Refused::Producer),
+        );
+    }
+
+    /// The login worked before, so the login server or the broker can have a short problem.
+    #[tokio::test]
+    async fn a_message_waits_for_a_login_that_is_refused_for_a_short_time() {
         use crate::test_utils::{Answer, FakeBroker};
 
         let broker = FakeBroker::start(|connection, command| match connection {
             0 if command.send.is_none() => Answer::Usual,
             0 => Answer::CloseConnection,
-            _ => Answer::Bytes(test_utils::refusal(
+            1..3 => Answer::Bytes(test_utils::refusal(
                 0,
                 proto::ServerError::AuthenticationError,
             )),
+            _ => Answer::Usual,
         })
         .await;
-        let retry_delay = Duration::from_secs(1);
         let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
             .with_operation_retry_options(crate::OperationRetryOptions {
-                retry_delay,
+                retry_delay: Duration::from_millis(200),
                 ..Default::default()
             })
             .build()
@@ -3210,15 +3288,9 @@ pub(crate) mod tests {
             .unwrap();
         let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
 
-        let start = Instant::now();
-        for _ in 0..3 {
-            let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
-            let error = sent.unwrap_err();
-            assert!(error.to_string().contains("AuthenticationError"), "{error}");
-        }
-        // one for each message, after the first connection
+        let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
+        assert_eq!(sent.unwrap().sequence_id, 0);
         assert_eq!(broker.commands(|c| c.connect.clone()).len(), 4);
-        assert!(start.elapsed() >= 2 * retry_delay, "no pause");
     }
 
     /// As the broker does when it unloads the topic.
