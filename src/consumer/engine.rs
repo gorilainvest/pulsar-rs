@@ -31,7 +31,7 @@ use crate::{
     },
     error::{ConnectionError, ConsumerError, ProducerError},
     message::{
-        proto::{command_subscribe::SubType, MessageIdData},
+        proto::{command_ack::ValidationError, command_subscribe::SubType, MessageIdData},
         Message as RawMessage,
     },
     producer::{Message, Producer},
@@ -49,11 +49,11 @@ const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
 
 /// The flow permits that a broker message uses: one for each message of a batch.
 fn permits_used(message: &RawMessage) -> i64 {
-    message
-        .payload
-        .as_ref()
-        .and_then(|payload| payload.metadata.num_messages_in_batch)
-        .unwrap_or(1) as i64
+    match &message.payload {
+        Some(Ok(payload)) => payload.metadata.num_messages_in_batch.unwrap_or(1) as i64,
+        Some(Err(damaged)) => damaged.permits as i64,
+        None => 1,
+    }
 }
 
 /// The place of a message in its topic. An id without the place in its batch stands for the whole
@@ -854,6 +854,44 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn ack(&mut self, message_id: MessageIdData, generation: Option<u64>, cumulative: bool) {
+        if let Some(message_id) = self.record_ack(message_id, generation, cumulative) {
+            self.send_ack(message_id, cumulative).await;
+        }
+    }
+
+    /// Acks an entry with a wrong checksum, as the other clients do, or the broker could send the
+    /// same bytes again and again. The subscription loses the message, or the whole batch.
+    async fn discard_damaged(&mut self, entry_id: MessageIdData) {
+        error!(
+            "Wrong checksum in message {}:{}:{}, the application of consumer {} does not get it",
+            entry_id.ledger_id,
+            entry_id.entry_id,
+            entry_id.partition.unwrap_or(-1),
+            self.debug_format(),
+        );
+        if self.kept_entries > 0 {
+            // The new subscription can still get an intact copy, and an ack would lose it. If the
+            // copy is damaged too, that one is acked.
+            self.kept_entries -= 1;
+            return;
+        }
+        // the application can have messages of this entry from an earlier delivery
+        self.record_ack(entry_id.clone(), None, false);
+        let error = Some(ValidationError::ChecksumMismatch);
+        let sender = self.connection.sender();
+        if let Err(e) = sender.send_ack(self.id, vec![entry_id], false, error).await {
+            // the connection is dead: not in `pending_acks`, for the same reason
+            error!("ack error: {:?}", e);
+        }
+    }
+
+    /// Records that a message is done, and returns the id to ack on the broker, if any.
+    fn record_ack(
+        &mut self,
+        message_id: MessageIdData,
+        generation: Option<u64>,
+        cumulative: bool,
+    ) -> Option<MessageIdData> {
         // the application is done with the message, whether or not the ack can be sent now
         if let Some(tracker) = self.negative_ack_tracker.as_mut() {
             if cumulative {
@@ -880,9 +918,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             }
         }
         self.stop_negative_ack_ticker_if_idle();
-        if let Some(message_id) = acked {
-            self.send_ack(message_id, cumulative).await;
-        }
+        acked
     }
 
     /// The messages whose resend delay ended. If one message of a batch is nacked, the nack brings
@@ -905,7 +941,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         let res = self
             .connection
             .sender()
-            .send_ack(self.id, vec![message_id.clone()], cumulative)
+            .send_ack(self.id, vec![message_id.clone()], cumulative, None)
             .await;
         if let Err(e) = res {
             error!("ack error: {:?}", e);
@@ -954,9 +990,19 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         message: Some(message),
                         ..
                     },
-                payload: Some(payload),
+                payload: Some(Ok(payload)),
             } => {
                 self.process_payload(message, payload).await?;
+            }
+            RawMessage {
+                command:
+                    BaseCommand {
+                        message: Some(message),
+                        ..
+                    },
+                payload: Some(Err(_)),
+            } => {
+                self.discard_damaged(message.message_id).await;
             }
             RawMessage {
                 command: BaseCommand {
@@ -1575,7 +1621,24 @@ mod tests {
         UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
         UnboundedSender<RawMessage>,
     ) {
-        let client: Pulsar<_> = Pulsar::builder("pulsar://127.0.0.1:6650", crate::TokioExecutor)
+        idle_engine_on("pulsar://127.0.0.1:6650", receiver_queue_size).await
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn idle_engine_on(
+        url: &str,
+        receiver_queue_size: usize,
+    ) -> (
+        ConsumerEngine<crate::TokioExecutor>,
+        mpsc::Receiver<InternalMessageIdDataResult>,
+        UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
+        UnboundedSender<RawMessage>,
+    ) {
+        let client: Pulsar<_> = Pulsar::builder(url, crate::TokioExecutor)
             .build()
             .await
             .unwrap();
@@ -1667,13 +1730,13 @@ mod tests {
                 }),
                 ..Default::default()
             },
-            payload: Some(Payload {
+            payload: Some(Ok(Payload {
                 metadata: proto::MessageMetadata {
                     num_messages_in_batch: Some(3),
                     ..Default::default()
                 },
                 data,
-            }),
+            })),
         }
     }
 
@@ -1697,8 +1760,99 @@ mod tests {
             .serialize(&mut data);
         }
         let mut batch = batch_of_three(entry_id);
-        batch.payload.as_mut().unwrap().data = data;
+        batch.payload.as_mut().unwrap().as_mut().unwrap().data = data;
         batch
+    }
+
+    /// A batch of three with a wrong checksum.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn damaged_batch(entry_id: u64) -> RawMessage {
+        let mut batch = batch_of_three(entry_id);
+        batch.payload = Some(Err(crate::message::DamagedPayload { permits: 3 }));
+        batch
+    }
+
+    /// The application acked one message of the batch and nacked another one, and then the broker
+    /// sends the batch again with a wrong checksum. The ack for the damaged batch covers all of it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn nothing_is_left_to_do_for_a_batch_that_comes_back_damaged() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.nack_redelivery_delay = Some(Duration::from_secs(60));
+        engine.unacked_message_redelivery_delay = Some(Duration::from_secs(60));
+        engine.process_message(batch_of_three(1)).await.unwrap();
+        let deliveries: Vec<_> = engine.deliveries.drain(..).map(Result::unwrap).collect();
+        let [first, second, third] = [0, 1, 2].map(|index| deliveries[index].0.clone());
+        engine.ack(first, Some(0), false).await;
+        engine.handle_negative_ack(second.clone(), None).await;
+        let received = InternalEngineMessage::Received(third.clone());
+        engine.handle_ack_opt(Some(received)).await;
+        assert!(engine.batch_acks.is_partly_acked(&third));
+        assert!(engine.is_nacked(&second));
+        assert_eq!(engine.unacked_messages.len(), 1);
+
+        engine.process_message(damaged_batch(1)).await.unwrap();
+        assert!(engine.deliveries.is_empty());
+        assert!(!engine.batch_acks.is_partly_acked(&third));
+        assert!(!engine.is_nacked(&second));
+        assert!(engine.unacked_messages.is_empty());
+    }
+
+    /// The damage can be on the way from the broker, so a new subscription can get an intact copy.
+    /// An ack from before would lose it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_damaged_batch_from_before_a_reconnection_is_not_acked_after_it() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, _| Answer::Usual).await;
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine_on(&broker.url, 10).await;
+        engine.options.durable = Some(false);
+        // a reader keeps both, and the new subscription gets both again
+        engine.received.push_back(damaged_batch(1));
+        engine.received.push_back(batch_of_three(2));
+        engine.reconnect().await.unwrap();
+        engine.received.push_back(damaged_batch(1));
+        engine.received.push_back(batch_of_three(2));
+        // The broker gets the acks in order, so an ack of another entry shows what came before it.
+        for marker in [8, 9] {
+            for _ in 0..2 {
+                let message = engine.received.pop_front().unwrap();
+                engine.process_message(message).await.unwrap();
+            }
+            engine.ack(message_id(1, marker, None), None, false).await;
+        }
+        let acked = || -> Vec<_> {
+            let acks = broker.commands(|c| c.ack.clone());
+            acks.iter().map(|(_, a)| a.message_id[0].entry_id).collect()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !acked().contains(&9) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(acked(), [8, 1, 9]);
+        let generations = engine.deliveries.drain(..).map(|d| d.unwrap().3);
+        assert_eq!(generations.collect::<Vec<_>>(), [0, 0, 0, 1, 1, 1]);
+
+        // the connection is dead, so this ack fails
+        engine.connection.sender().simulate_writer_failure();
+        engine.process_message(damaged_batch(3)).await.unwrap();
+        assert!(engine.pending_acks.is_empty());
     }
 
     #[tokio::test]
@@ -1913,7 +2067,7 @@ mod tests {
         ] {
             let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
             let mut message = batch_of_three(1);
-            message.payload = Some(Payload {
+            message.payload = Some(Ok(Payload {
                 metadata: proto::MessageMetadata {
                     compression: Some(proto::CompressionType::Lz4 as i32),
                     uncompressed_size: Some(size),
@@ -1924,7 +2078,7 @@ mod tests {
                     .step_by(2)
                     .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
                     .collect(),
-            });
+            }));
 
             engine.process_message(message).await.unwrap();
             let received = engine.deliveries.drain(..).map(|delivery| {
@@ -2161,7 +2315,7 @@ mod tests {
             }
             let mut batch = batch_of_three(entry_id);
             batch.command.message.as_mut().unwrap().redelivery_count = Some(1);
-            let payload = batch.payload.as_mut().unwrap();
+            let payload = batch.payload.as_mut().unwrap().as_mut().unwrap();
             payload.metadata.num_messages_in_batch = Some(2);
             payload.data = data;
 
@@ -2190,7 +2344,7 @@ mod tests {
         });
         let mut message = batch_of_three(1);
         message.command.message.as_mut().unwrap().redelivery_count = Some(1);
-        let payload = message.payload.as_mut().unwrap();
+        let payload = message.payload.as_mut().unwrap().as_mut().unwrap();
         payload.metadata.num_messages_in_batch = None;
         payload.data = vec![0; 6_000_000];
 

@@ -2379,42 +2379,21 @@ mod tests {
 
     /// The other clients ack such a message with `ChecksumMismatch` and go on. Ending the
     /// connection stops everything else on it, and the broker sends the same message again. The
-    /// application can get an error for it or not.
+    /// application gets only the next message.
     #[tokio::test]
-    #[ignore = "a wrong checksum ends the connection, again and again"]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
     async fn a_message_with_a_wrong_checksum_does_not_end_the_connection() {
-        use crate::test_utils::{encode, Answer, FakeBroker};
+        use crate::test_utils::{Answer, FakeBroker};
 
         let broker = FakeBroker::start(|_, command| {
             let Some(flow) = &command.flow else {
                 return Answer::Usual;
             };
-            let message = |entry_id| {
-                encode(crate::message::Message {
-                    command: proto::BaseCommand {
-                        r#type: proto::base_command::Type::Message as i32,
-                        message: Some(proto::CommandMessage {
-                            consumer_id: flow.consumer_id,
-                            message_id: MessageIdData {
-                                ledger_id: 1,
-                                entry_id,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    payload: Some(Payload {
-                        metadata: Default::default(),
-                        data: serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap(),
-                    }),
-                })
-            };
+            let message = |entry_id| entry_on_the_wire(flow.consumer_id, entry_id, None);
             let mut damaged = message(1);
             *damaged.last_mut().unwrap() ^= 1;
             Answer::Bytes([damaged, message(2)].concat())
@@ -2426,15 +2405,8 @@ mod tests {
             .unwrap();
         let mut consumer = consumer_with(&client, "topic", "sub", SubType::Shared).await;
 
-        let next = async {
-            loop {
-                if let Ok(msg) = consumer.next().await.expect("the consumer stopped") {
-                    break msg.deserialize().unwrap().msg;
-                }
-            }
-        };
-        let next = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, next).await;
-        assert_eq!(next.expect("no message after the damaged one"), 2);
+        let next = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        assert_eq!(next.unwrap().deserialize().unwrap().msg, 2);
         assert_eq!(broker.commands(|c| c.connect.clone()).len(), 1);
         let acks = || {
             broker.commands(|c| {
@@ -2448,6 +2420,148 @@ mod tests {
         }
         let mismatch = proto::command_ack::ValidationError::ChecksumMismatch as i32;
         assert_eq!(acks(), [(0, (1, Some(mismatch)))]);
+    }
+
+    /// The bytes of a message for a consumer. The data is the number of its entry, once for each
+    /// message of a batch.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn entry_on_the_wire(consumer_id: u64, entry_id: u64, batch_size: Option<i32>) -> Vec<u8> {
+        let number = serde_json::to_vec(&test_data("topic", entry_id as u32)).unwrap();
+        crate::test_utils::encode(crate::message::Message {
+            command: proto::BaseCommand {
+                r#type: proto::base_command::Type::Message as i32,
+                message: Some(proto::CommandMessage {
+                    consumer_id,
+                    message_id: MessageIdData {
+                        ledger_id: 1,
+                        entry_id,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payload: Some(Ok(Payload {
+                metadata: proto::MessageMetadata {
+                    num_messages_in_batch: batch_size,
+                    ..Default::default()
+                },
+                data: number.repeat(batch_size.unwrap_or(1) as usize),
+            })),
+        })
+    }
+
+    /// The broker counts each message of a batch. If the consumer does not ask for all of them
+    /// again, each damaged batch makes its window smaller, until it gets nothing more.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn damaged_messages_give_their_permits_back() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        // 6 of the 10 permits, so the consumer asks for more
+        for (entries, batch_size) in [(6, None), (2, Some(3)), (1, Some(6))] {
+            let broker = FakeBroker::start(move |_, command| match &command.flow {
+                Some(flow) if flow.message_permits == 10 => {
+                    let damaged = (0..entries).map(|entry_id| {
+                        let mut bytes = entry_on_the_wire(flow.consumer_id, entry_id, batch_size);
+                        *bytes.last_mut().unwrap() ^= 1;
+                        bytes
+                    });
+                    Answer::Bytes(damaged.collect::<Vec<_>>().concat())
+                }
+                _ => Answer::Usual,
+            })
+            .await;
+            let builder = Pulsar::builder(&broker.url, TokioExecutor);
+            let client: Pulsar<_> = builder.build().await.unwrap();
+            let _consumer = batch_consumer(&client, "topic", SubType::Shared)
+                .with_batch_size(10)
+                .build::<TestData>()
+                .await
+                .unwrap();
+
+            let flows = || broker.commands(|c| Some(c.flow.as_ref()?.message_permits));
+            let deadline = Instant::now() + DEFAULT_RECV_TIMEOUT;
+            while flows().len() < 2 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let case = format!("{entries} entries with a batch size of {batch_size:?}");
+            assert_eq!(flows(), [(0, 10), (0, 6)], "{case}");
+            // one for the whole entry
+            let acks = broker.commands(|c| {
+                let ack = c.ack.as_ref()?;
+                let [id] = &ack.message_id[..] else {
+                    panic!("{ack:?}");
+                };
+                Some((id.entry_id, id.batch_index, ack.validation_error))
+            });
+            let mismatch = proto::command_ack::ValidationError::ChecksumMismatch as i32;
+            let expected = (0..entries).map(|entry_id| (0, (entry_id, None, Some(mismatch))));
+            assert_eq!(acks, expected.collect::<Vec<_>>(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reader_goes_on_after_a_message_with_a_wrong_checksum() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| {
+            let Some(flow) = &command.flow else {
+                return Answer::Usual;
+            };
+            let entry = |entry_id| entry_on_the_wire(flow.consumer_id, entry_id, None);
+            let mut damaged = entry(2);
+            *damaged.last_mut().unwrap() ^= 1;
+            Answer::Bytes([entry(1), damaged, entry(3)].concat())
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut reader = client
+            .reader()
+            .with_topic("topic")
+            .into_reader::<TestData>()
+            .await
+            .unwrap();
+
+        for expected in [1, 3] {
+            let next = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, reader.next()).await;
+            let next = next.unwrap_or_else(|_| panic!("no message {expected}"));
+            let msg = next.expect("the reader stopped").unwrap();
+            assert_eq!(msg.deserialize().unwrap().msg, expected);
+        }
+        assert_eq!(broker.commands(|c| c.connect.clone()).len(), 1);
+        let mismatch = proto::command_ack::ValidationError::ChecksumMismatch as i32;
+        let acks = || {
+            broker.commands(|c| {
+                let ack = c.ack.as_ref()?;
+                Some((ack.message_id[0].entry_id, ack.validation_error))
+            })
+        };
+        let deadline = Instant::now() + DEFAULT_RECV_TIMEOUT;
+        while acks().len() < 3 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut acks = acks();
+        // the application acks at the same time as the client
+        acks.sort();
+        assert_eq!(
+            acks,
+            [(0, (1, None)), (0, (2, Some(mismatch))), (0, (3, None))]
+        );
     }
 
     /// A compacted topic with a batch of which messages 1, 2 and 3 are left, and a batch with
