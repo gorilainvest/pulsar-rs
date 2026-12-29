@@ -5099,7 +5099,164 @@ mod tests {
         // short pauses first, then one retry delay each
         let expected = 5 + start.elapsed().as_millis() as usize / 100;
         assert!(reconnections <= expected, "{reconnections} reconnections");
-        assert!(reconnections > 3, "the consumer does not go on");
+        // without a limit for the pauses, it would be 8
+        assert!(reconnections > 10, "only {reconnections} reconnections");
+    }
+
+    /// The command with which the broker closes a consumer, but not its connection.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn close_of_the_broker(consumer_id: u64) -> crate::test_utils::Answer {
+        crate::test_utils::Answer::Bytes(crate::test_utils::encode(crate::message::Message {
+            command: proto::BaseCommand {
+                r#type: proto::base_command::Type::CloseConsumer as i32,
+                close_consumer: Some(proto::CommandCloseConsumer {
+                    consumer_id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payload: None,
+        }))
+    }
+
+    /// The other clients wait at least 100 ms before each new subscription.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_does_not_flood_a_broker_that_closes_it_each_time() {
+        use crate::test_utils::Answer;
+
+        let start = std::time::Instant::now();
+        let (_consumer, broker) =
+            reconnecting_consumer_with(None, None, |_, command| match &command.flow {
+                Some(flow) => close_of_the_broker(flow.consumer_id),
+                None => Answer::Usual,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let subscriptions = broker.commands(|c| c.subscribe.clone()).len();
+        // the first one, and then one each 100 ms
+        let expected = 6 + start.elapsed().as_millis() as usize / 100;
+        assert!(subscriptions <= expected, "{subscriptions} subscriptions");
+        assert!(subscriptions > 3, "the consumer does not go on");
+    }
+
+    /// The pauses got long, and then a subscription worked for some time. An unload ends it, and
+    /// right after that the broker stops.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn the_pauses_are_short_again_after_a_subscription_that_worked() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::test_utils::{Answer, FakeBroker};
+
+        // the connection with this number works until the application acks
+        const WORKS: usize = 7;
+        let flows = AtomicU64::new(0);
+        let broker =
+            FakeBroker::start(
+                move |connection, command| match (&command.flow, &command.ack) {
+                    (Some(_), _) if connection < WORKS => Answer::CloseConnection,
+                    (Some(_), _)
+                        if connection == WORKS && flows.fetch_add(1, Ordering::Relaxed) == 1 =>
+                    {
+                        Answer::CloseConnection
+                    }
+                    (_, Some(ack)) => close_of_the_broker(ack.consumer_id),
+                    _ => Answer::Usual,
+                },
+            )
+            .await;
+        let retry_delay = Duration::from_millis(1000);
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 10, None).await;
+        let until = |connection, flows| {
+            let count = move |broker: &FakeBroker| {
+                let all = broker.commands(|c| c.flow);
+                all.iter()
+                    .filter(|(number, _)| *number == connection)
+                    .count()
+            };
+            let broker = &broker;
+            async move {
+                let flows = async {
+                    while count(broker) < flows {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(RECOVERY_TIMEOUT, flows)
+                    .await
+                    .unwrap_or_else(|_| panic!("no flow on connection {connection}"));
+            }
+        };
+        until(WORKS, 1).await;
+        tokio::time::sleep(retry_delay + Duration::from_millis(100)).await;
+
+        let id = proto::MessageIdData::default();
+        consumer.ack_with_id("topic", id).await.unwrap();
+        until(WORKS, 2).await;
+        let end = std::time::Instant::now();
+        until(WORKS + 1, 1).await;
+        let pause = end.elapsed();
+        assert!(pause < retry_delay / 2, "a pause of {pause:?}");
+    }
+
+    /// Any pause would take 500 ms here.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_reconnects_at_once_after_a_subscription_that_worked() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| match &command.ack {
+            Some(_) => Answer::CloseConnection,
+            None => Answer::Usual,
+        })
+        .await;
+        let pause = Duration::from_millis(500);
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: pause,
+                ..Default::default()
+            })
+            .with_connection_retry_options(crate::ConnectionRetryOptions {
+                min_backoff: pause,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 10, None).await;
+        tokio::time::sleep(pause + Duration::from_millis(100)).await;
+
+        let id = proto::MessageIdData::default();
+        consumer.ack_with_id("topic", id).await.unwrap();
+        let start = std::time::Instant::now();
+        while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+            assert!(start.elapsed() < pause, "the consumer waits");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// The first connection ends soon after the subscription, so there is a pause before the next.
