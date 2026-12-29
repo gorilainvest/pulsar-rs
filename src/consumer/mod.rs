@@ -2370,7 +2370,11 @@ mod tests {
             let error = error.expect("a message that cannot be decompressed");
             assert!(error.contains("Decompression failed"), "{error}");
         }
-        assert_eq!(recv_exactly(&mut consumer, 1).await.0, [20]);
+        let (numbers, messages) = recv_exactly(&mut consumer, 1).await;
+        assert_eq!(numbers, [20]);
+        consumer.ack(&messages[0]).await.unwrap();
+        // a client that can decompress them can still get them
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 20).await;
     }
 
     /// The other clients ack such a message with `ChecksumMismatch` and go on. Ending the
@@ -4386,5 +4390,243 @@ mod tests {
         );
 
         consumer.ack(&msg).await.unwrap();
+    }
+
+    /// Waits until the consumer subscribes a second time. It must not stop before.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn subscribes_again(
+        consumer: &mut Consumer<TestData, TokioExecutor>,
+        broker: &crate::test_utils::FakeBroker,
+    ) {
+        let subscribed = async {
+            while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            next = consumer.next() => panic!("the consumer stopped: {:?}", next.map(|m| m.err())),
+            subscribed = tokio::time::timeout(RECOVERY_TIMEOUT, subscribed) => {
+                subscribed.expect("the consumer did not subscribe again")
+            }
+        }
+    }
+
+    /// The connection goes silent, but nobody closes it, as when a proxy or a NAT forgets it. A
+    /// consumer that waits sends nothing, so only the ping of the client can find out.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_waiting_consumer_leaves_a_silent_connection() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let silent = AtomicBool::new(false);
+        let broker = FakeBroker::start(move |connection, command| {
+            // the flow is the last command of a new consumer
+            silent.fetch_or(command.flow.is_some(), Ordering::SeqCst);
+            if connection == 0 && silent.load(Ordering::SeqCst) {
+                Answer::Bytes(vec![])
+            } else {
+                Answer::Usual
+            }
+        })
+        .await;
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_connection_retry_options(crate::ConnectionRetryOptions {
+                keep_alive: Duration::from_millis(500),
+                ..Default::default()
+            })
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: Duration::from_secs(1),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 1000, None).await;
+        subscribes_again(&mut consumer, &broker).await;
+    }
+
+    /// A proxy or a load balancer without its broker accepts connections and closes them. As
+    /// `testConsumerReconnect` of the Java client.
+    #[tokio::test]
+    #[ignore = "the consumer stops after one failed reconnection, unless it was refused or timed out"]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_goes_on_after_some_failed_reconnections() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match connection {
+            0 if command.flow.is_none() => Answer::Usual,
+            0..=2 => Answer::CloseConnection,
+            _ => Answer::Usual,
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 1000, None).await;
+        subscribes_again(&mut consumer, &broker).await;
+    }
+
+    /// Both consumers must also get some keys when they subscribe again. As
+    /// `TestConsumerKeyShared` of the Go client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn key_shared_gives_each_key_to_one_consumer_also_after_a_reconnection() {
+        const KEYS: u32 = 20;
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = format!("key_shared_owner_{}", rand::random::<u32>());
+        let mut first = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
+        let mut second = new_consumer(&client, &topic, SubType::KeyShared, 1000, None).await;
+
+        for start in [0, 5 * KEYS] {
+            if start > 0 {
+                crate::test_utils::unload_topic("public", "default", &topic).await;
+                let consumers =
+                    |s: &serde_json::Value| Some(s["consumers"].as_array()?.len() as u64);
+                wait_for_stat(&topic, consumers, 2).await;
+            }
+            send_with_keys(&client, &topic, start..start + 5 * KEYS, KEYS).await;
+
+            let (mut of_first, mut of_second) = (Vec::new(), Vec::new());
+            while of_first.len() + of_second.len() < 5 * KEYS as usize {
+                let (msg, from_first) = recv_from_either(&mut first, &mut second).await;
+                let (consumer, numbers) = if from_first {
+                    (&mut first, &mut of_first)
+                } else {
+                    (&mut second, &mut of_second)
+                };
+                consumer.ack(&msg).await.unwrap();
+                let number = msg.deserialize().unwrap().msg;
+                // the broker can lose some acks when it unloads the topic
+                if number >= start {
+                    numbers.push(number);
+                }
+            }
+            let keys =
+                |numbers: &[u32]| HashSet::<u32>::from_iter(numbers.iter().map(|n| n % KEYS));
+            assert!(
+                !of_first.is_empty() && !of_second.is_empty(),
+                "one consumer has all keys, from {start}"
+            );
+            assert!(
+                keys(&of_first).is_disjoint(&keys(&of_second)),
+                "a key went to both consumers: {of_first:?} and {of_second:?}"
+            );
+            wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+        }
+    }
+
+    /// The application does not get the messages that go to the dead letter topic, but the broker
+    /// counts them against the permits. As `TestAvailablePermitsLeak` of the Go client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn dead_letters_give_their_permits_back() {
+        const MESSAGES: u32 = 40;
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "dead_letter_permits", MESSAGES, None).await;
+        let dead_letter_topic = format!("{topic}_dlq");
+        let mut dead_letters =
+            new_consumer(&client, &dead_letter_topic, SubType::Shared, 1000, None).await;
+        // more messages than it asks for at once
+        let mut consumer: Consumer<TestData, _> = batch_consumer(&client, &topic, SubType::Shared)
+            .with_batch_size(10)
+            .with_dead_letter_policy(DeadLetterPolicy {
+                max_redeliver_count: 1,
+                dead_letter_topic,
+            })
+            .build()
+            .await
+            .unwrap();
+        for received in 0..MESSAGES {
+            let msg = recv_within(&mut consumer, RECOVERY_TIMEOUT)
+                .await
+                .unwrap_or_else(|e| panic!("only {received} messages: {e}"));
+            consumer.nack(&msg).await.unwrap();
+        }
+        let moved = HashSet::<u32>::from_iter(recv_all(&mut dead_letters, 40).await);
+        assert_eq!(moved.len(), MESSAGES as usize, "missing dead letters");
+
+        let last = test_data(&topic, MESSAGES);
+        client.send(&topic, &last).await.unwrap().await.unwrap();
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .expect("the consumer has no permits left");
+        assert_eq!(msg.deserialize().unwrap().msg, MESSAGES);
+    }
+
+    /// The other messages are not late yet, and each time that the broker sends them again brings
+    /// them closer to the dead letter topic. As
+    /// `testRemoveExpiredMessagesFromQueueMatchesAckTimeoutIds` of the Java client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn an_expired_message_does_not_bring_back_the_others() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "resend_only_expired", 2, None).await;
+        let delay = Some(Duration::from_secs(6));
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, delay).await;
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let second = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(second.deserialize().unwrap().msg, 1);
+
+        // the first one comes after 6 s, when the second one still has more than 4 s left
+        let (numbers, messages) = recv_exactly(&mut consumer, 1).await;
+        assert_eq!(numbers, [0]);
+        consumer.ack(&messages[0]).await.unwrap();
+        consumer.ack(&second).await.unwrap();
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
+    }
+
+    /// Each request makes the broker count one more delivery, and after some of them the message
+    /// goes to the dead letter topic.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn an_expired_message_is_asked_for_once() {
+        let client = crate::test_utils::new_pulsar().await;
+        let topic = topic_with_messages(&client, "resend_once", 1, None).await;
+        let delay = Some(Duration::from_secs(2));
+        let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, delay).await;
+        recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
+            .await
+            .unwrap();
+        // the application is still busy when the message comes again
+        tokio::time::sleep(Duration::from_secs(6)).await;
+
+        let (_, messages) = recv_exactly(&mut consumer, 1).await;
+        assert_eq!(messages[0].redelivery_count(), 1);
+        consumer.ack(&messages[0]).await.unwrap();
+        wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 0).await;
     }
 }

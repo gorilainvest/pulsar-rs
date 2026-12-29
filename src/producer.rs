@@ -1844,6 +1844,7 @@ pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use assert_matches::assert_matches;
     use futures::executor::block_on;
     use log::LevelFilter;
 
@@ -2989,6 +2990,128 @@ pub(crate) mod tests {
                 .unwrap();
 
             assert!(send_receipt.producer_id == producer_id);
+        }
+    }
+
+    /// The connection closes while messages wait for their receipts, and so do the next ones, until
+    /// one works again. The same happens a second time. The application sends nothing in the
+    /// meantime, so the producer has to come back on its own. As `testCheckSequenceId` of the Java
+    /// client.
+    #[tokio::test]
+    async fn messages_keep_their_order_and_ids_through_an_outage() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        // more than one attempt for each waiting message
+        const REFUSED: usize = 5;
+        const LAST: usize = 2 * (REFUSED + 1);
+        let broker = FakeBroker::start(|connection, command| {
+            let refused = connection % (REFUSED + 1) != 0;
+            let id = command.send.as_ref().map_or(0, |send| send.sequence_id);
+            match connection {
+                // The first outage starts after the last send, because a send reconnects too.
+                0 if id == 2 || id == 3 => Answer::Bytes(Vec::new()),
+                _ if connection < LAST && (refused || id >= 2) => Answer::CloseConnection,
+                _ => Answer::Usual,
+            }
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let pulsar = builder.build().await.unwrap();
+        let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+
+        let mut receipts = Vec::new();
+        for i in 0..5 {
+            let receipt = producer.send_non_blocking(format!("{i}")).await.unwrap();
+            if i < 2 {
+                receipt.await.unwrap();
+            } else {
+                receipts.push(receipt);
+            }
+        }
+        let receipts = tokio::time::timeout(Duration::from_secs(20), try_join_all(receipts));
+        let receipts = receipts.await.expect("a message got no receipt").unwrap();
+        let confirmed: Vec<_> = receipts.iter().map(|r| r.sequence_id).collect();
+        assert_eq!(confirmed, [2, 3, 4]);
+        let mut sent = broker.commands(|c| Some(c.send.as_ref()?.sequence_id));
+        sent.retain(|(connection, _)| *connection >= LAST);
+        assert_eq!(sent, [(LAST, 2), (LAST, 3), (LAST, 4)]);
+    }
+
+    /// The broker stops reading, as when a proxy in front of it hangs, but the connection stays open.
+    /// The outbound queue fills up, and `block_queue_if_full` makes the next message wait. As
+    /// `TestRequestOnCnx_TimeoutWhileSendQueueFull` of the Go client.
+    #[tokio::test]
+    #[ignore = "a message that waits for room in the outbound queue has no time limit"]
+    async fn a_send_that_waits_for_the_full_queue_times_out() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match command.send {
+            Some(_) if connection == 0 => Answer::StopReading,
+            _ => Answer::Usual,
+        })
+        .await;
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_outbound_channel_size(1)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                // long enough to fill the queue before the first message times out
+                operation_timeout: Duration::from_secs(3),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let options = ProducerOptions {
+            block_queue_if_full: true,
+            ..Default::default()
+        };
+        let builder = pulsar.producer().with_topic("topic").with_options(options);
+        let mut producer = builder.build().await.unwrap();
+
+        // A ping without an answer closes the connection, which ends the wait too. The first one comes
+        // with the connection, and the next one after a minute.
+        while broker.commands(|c| c.ping).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The broker reads the first message. The second one does not fit in the buffers of the
+        // socket, so the connection can send nothing more, and the next ones fill the queue.
+        for i in 0..20 {
+            let size = if i == 1 { 30_000_000 } else { 1 };
+            let send = producer.send_non_blocking("x".repeat(size));
+            let sent = tokio::time::timeout(Duration::from_secs(8), send).await;
+            if let Err(error) = sent.expect("still waiting for the queue") {
+                // not `SlowDown`, which means that the send did not wait
+                assert_matches!(
+                    error,
+                    Error::Producer(ProducerError::Connection(ConnectionError::Io(e)))
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                );
+                return;
+            }
+        }
+        panic!("the queue never was full");
+    }
+
+    /// The application waits for the receipts only after it closed or dropped the producer. As
+    /// `TestExplicitCloseReturnsAfterPendingCallbacks` of the Go client.
+    #[tokio::test]
+    #[ignore = "a producer that closes can overtake its own messages, and they get no receipt"]
+    async fn a_producer_that_closes_first_sends_its_messages() {
+        let pulsar = test_utils::new_pulsar().await;
+        for drops in [false, true] {
+            let topic = format!("producer_close_{}", rand::random::<u32>());
+            let mut producer = pulsar.producer().with_topic(topic).build().await.unwrap();
+            let mut receipts = Vec::new();
+            for i in 0..50 {
+                receipts.push(producer.send_non_blocking(format!("{i}")).await.unwrap());
+            }
+            if drops {
+                drop(producer);
+            } else {
+                producer.close().await.unwrap();
+            }
+            let receipts = tokio::time::timeout(Duration::from_secs(10), try_join_all(receipts));
+            let receipts = receipts.await.expect("still waiting for a receipt");
+            assert!(receipts.is_ok(), "dropped: {drops}, {receipts:?}");
         }
     }
 }
