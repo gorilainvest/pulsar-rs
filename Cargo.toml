@@ -67,6 +67,22 @@ reqwest = { version = "0.13", features = ["json"] }
 prost-build = "^0.13.4"
 protobuf-src = { version = "^2.1.0", optional = true }
 
+[[example]]
+name = "batching"
+required-features = ["compression"]
+
+[[example]]
+name = "consumer"
+required-features = ["auth-oauth2"]
+
+[[example]]
+name = "negative_ack"
+required-features = ["auth-oauth2"]
+
+[[example]]
+name = "producer"
+required-features = ["auth-oauth2"]
+
 [features]
 async-std-runtime = ["async-std", "asynchronous-codec", "native-tls", "async-native-tls"]
 async-std-rustls-runtime = ["async-std-rustls-runtime-aws-lc-rs"]

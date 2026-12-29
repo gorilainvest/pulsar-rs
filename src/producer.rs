@@ -1,7 +1,6 @@
 //! Message publication
 use std::{
     collections::{btree_map::Entry, BTreeMap, HashMap, VecDeque},
-    io::Write,
     pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -813,6 +812,15 @@ impl<Exe: Executor> TopicProducer<Exe> {
 }
 
 #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
+#[cfg_attr(
+    not(any(
+        feature = "lz4",
+        feature = "flate2",
+        feature = "zstd",
+        feature = "snap"
+    )),
+    allow(unused_mut)
+)]
 fn compress_message(
     mut message: ProducerMessage,
     compression: &Option<Compression>,
@@ -832,6 +840,8 @@ fn compress_message(
         }
         #[cfg(feature = "flate2")]
         Some(Compression::Zlib(compression)) => {
+            use std::io::Write;
+
             let mut e = flate2::write::ZlibEncoder::new(Vec::new(), compression.level);
             e.write_all(&message.payload[..])
                 .map_err(ProducerError::Io)?;
@@ -853,6 +863,8 @@ fn compress_message(
         }
         #[cfg(feature = "snap")]
         Some(Compression::Snappy(..)) => {
+            use std::io::Write;
+
             let mut compressed_payload = Vec::new();
             {
                 let mut encoder = snap::write::FrameEncoder::new(&mut compressed_payload);

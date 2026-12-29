@@ -160,6 +160,17 @@ extern crate prost_derive;
 #[macro_use]
 extern crate serde;
 
+#[cfg(not(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring",
+    feature = "async-std-runtime",
+    feature = "async-std-rustls-runtime-aws-lc-rs",
+    feature = "async-std-rustls-runtime-ring"
+)))]
+compile_error!(
+    "No runtime is selected, please choose one, for example the feature \"tokio-runtime\""
+);
 #[cfg(all(feature = "tokio-rustls-runtime-aws-lc-rs", feature = "tokio-runtime"))]
 compile_error!("You have selected both features \"tokio-rustls-runtime-aws-lc-rs\" and \"tokio-runtime\" which are exclusive, please choose one of them");
 #[cfg(all(feature = "tokio-rustls-runtime-ring", feature = "tokio-runtime"))]
