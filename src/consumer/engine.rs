@@ -702,13 +702,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         self.negative_ack_ticker_running = Some(ticker_running.clone());
         let due_event_pending = self.negative_ack_due_event_pending.clone();
         let mut ticks_tx = self.ticks_tx.clone();
-        let mut interval = self
-            .client
-            .executor
-            .interval(NEGATIVE_ACK_REDELIVERY_TICK_INTERVAL);
+        let executor = self.client.executor.clone();
 
         let spawn_result = self.client.executor.spawn(Box::pin(async move {
-            while interval.next().await.is_some() {
+            // an interval would make up for all ticks that the engine missed during a reconnection
+            loop {
+                executor.delay(NEGATIVE_ACK_REDELIVERY_TICK_INTERVAL).await;
                 if !ticker_running.load(Ordering::SeqCst) {
                     break;
                 }
@@ -1914,6 +1913,39 @@ mod tests {
             engine.next_event().await,
             InternalEngineEvent::EngineMessage(Some(InternalEngineMessage::Ack(..)))
         ));
+    }
+
+    /// The engine takes no ticks while it reconnects, which can last for hours.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn the_ticks_of_a_long_reconnection_do_not_come_all_at_once() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.start_unacked_redelivery_ticker().unwrap();
+        // not due yet, so its ticker runs
+        engine
+            .handle_negative_ack(message_id(1, 2, None), None)
+            .await;
+        tokio::time::sleep(Duration::from_secs(4)).await;
+
+        let mut ticks = Vec::new();
+        let soon = tokio::time::Instant::now() + Duration::from_millis(200);
+        while let Ok(event) = tokio::time::timeout_at(soon, engine.next_event()).await {
+            let InternalEngineEvent::EngineMessage(tick) = event else {
+                panic!("only ticks are expected");
+            };
+            ticks.push(match tick {
+                Some(InternalEngineMessage::UnackedRedelivery) => "unacked",
+                Some(InternalEngineMessage::NegativeAckRedelivery) => "nack",
+                _ => "other",
+            });
+            engine.handle_ack_opt(tick).await;
+        }
+        ticks.sort_unstable();
+        assert_eq!(ticks, ["nack", "unacked"]);
     }
 
     /// A broker message with a batch of 3.
