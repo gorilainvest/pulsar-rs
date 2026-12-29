@@ -4586,18 +4586,18 @@ mod tests {
     async fn an_expired_message_does_not_bring_back_the_others() {
         let client = crate::test_utils::new_pulsar().await;
         let topic = topic_with_messages(&client, "resend_only_expired", 2, None).await;
-        let delay = Some(Duration::from_secs(4));
+        let delay = Some(Duration::from_secs(6));
         let mut consumer = new_consumer(&client, &topic, SubType::Shared, 1000, delay).await;
         recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let second = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT)
             .await
             .unwrap();
         assert_eq!(second.deserialize().unwrap().msg, 1);
 
-        // the first one comes after 4 s, when the second one still has more than 2 s left
+        // the first one comes after 6 s, when the second one still has more than 4 s left
         let (numbers, messages) = recv_exactly(&mut consumer, 1).await;
         assert_eq!(numbers, [0]);
         consumer.ack(&messages[0]).await.unwrap();

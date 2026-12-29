@@ -1844,6 +1844,7 @@ pub(crate) fn utf8_partition_key(key: impl Into<String>) -> (String, bool) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use assert_matches::assert_matches;
     use futures::executor::block_on;
     use log::LevelFilter;
 
@@ -3005,11 +3006,12 @@ pub(crate) mod tests {
         const LAST: usize = 2 * (REFUSED + 1);
         let broker = FakeBroker::start(|connection, command| {
             let refused = connection % (REFUSED + 1) != 0;
-            let waits = |send: &proto::CommandSend| send.sequence_id >= 2;
-            if connection < LAST && (refused || command.send.as_ref().is_some_and(waits)) {
-                Answer::CloseConnection
-            } else {
-                Answer::Usual
+            let id = command.send.as_ref().map_or(0, |send| send.sequence_id);
+            match connection {
+                // The first outage starts after the last send, because a send reconnects too.
+                0 if id == 2 || id == 3 => Answer::Bytes(Vec::new()),
+                _ if connection < LAST && (refused || id >= 2) => Answer::CloseConnection,
+                _ => Answer::Usual,
             }
         })
         .await;
@@ -3076,7 +3078,13 @@ pub(crate) mod tests {
             let size = if i == 1 { 30_000_000 } else { 1 };
             let send = producer.send_non_blocking("x".repeat(size));
             let sent = tokio::time::timeout(Duration::from_secs(8), send).await;
-            if sent.expect("still waiting for the queue").is_err() {
+            if let Err(error) = sent.expect("still waiting for the queue") {
+                // not `SlowDown`, which means that the send did not wait
+                assert_matches!(
+                    error,
+                    Error::Producer(ProducerError::Connection(ConnectionError::Io(e)))
+                        if e.kind() == std::io::ErrorKind::TimedOut
+                );
                 return;
             }
         }
