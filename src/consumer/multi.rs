@@ -8,7 +8,10 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use futures::{future::try_join_all, Stream};
+use futures::{
+    future::{join_all, try_join_all},
+    Stream,
+};
 use regex::Regex;
 
 use crate::{
@@ -110,11 +113,9 @@ impl<T: DeserializeMessage, Exe: Executor> MultiTopicConsumer<T, Exe> {
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close(&mut self) -> Result<(), Error> {
-        for consumer in self.consumers.values_mut() {
-            consumer.close().await?;
-        }
-
-        Ok(())
+        // all of them, also if one fails because it has no connection
+        let closed = join_all(self.consumers.values_mut().map(|c| c.close())).await;
+        closed.into_iter().collect()
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

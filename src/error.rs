@@ -25,6 +25,21 @@ pub enum Error {
     Admin(AdminError),
 }
 
+impl Error {
+    /// See [`ConnectionError::is_temporary`].
+    pub(crate) fn is_temporary(&self) -> bool {
+        match self {
+            Error::Connection(e)
+            | Error::Consumer(ConsumerError::Connection(e))
+            | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => e.is_temporary(),
+            Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => {
+                *kind == Some(ServerError::TooManyRequests)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<ConnectionError> for Error {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn from(err: ConnectionError) -> Self {
@@ -145,6 +160,19 @@ impl ConnectionError {
         }
     }
 
+    /// Whether the broker or the authentication provider refuses the login of the client, so that it
+    /// fails again with the same credentials.
+    pub(crate) fn is_refused_login(&self) -> bool {
+        matches!(
+            self,
+            ConnectionError::Authentication(AuthenticationError::Custom(_))
+                | ConnectionError::PulsarError(
+                    Some(ServerError::AuthenticationError | ServerError::AuthorizationError),
+                    _
+                )
+        )
+    }
+
     /// The same error for another task that waits for the same connection. TLS errors only keep
     /// their text.
     pub(crate) fn copy(&self) -> ConnectionError {
@@ -183,6 +211,31 @@ impl ConnectionError {
             ConnectionError::NotFound => ConnectionError::NotFound,
             ConnectionError::Canceled => ConnectionError::Canceled,
             ConnectionError::Shutdown => ConnectionError::Shutdown,
+        }
+    }
+
+    /// Whether a later attempt can succeed, because the client got no usable connection or the
+    /// broker is not able to answer now. `false` if the broker or the authentication refused the
+    /// client.
+    pub(crate) fn is_temporary(&self) -> bool {
+        match self {
+            ConnectionError::Io(_)
+            | ConnectionError::Disconnected
+            | ConnectionError::Decoding(_)
+            | ConnectionError::Tls(_)
+            | ConnectionError::NotFound
+            | ConnectionError::Canceled => true,
+            ConnectionError::PulsarError(kind, _) => matches!(
+                kind,
+                // the first one is also the answer of a proxy that does not reach its broker
+                Some(
+                    ServerError::ServiceNotReady
+                        | ServerError::MetadataError
+                        | ServerError::PersistenceError
+                        | ServerError::TooManyRequests
+                )
+            ),
+            e => e.establish_retryable(),
         }
     }
 }

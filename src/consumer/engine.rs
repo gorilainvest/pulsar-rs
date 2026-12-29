@@ -10,8 +10,9 @@ use std::{
 };
 
 use futures::{
-    channel::{mpsc, mpsc::UnboundedSender},
-    FutureExt, SinkExt, StreamExt,
+    channel::mpsc,
+    future::{select, Either},
+    pin_mut, FutureExt, SinkExt, StreamExt,
 };
 
 use crate::{
@@ -61,6 +62,71 @@ fn permits_used(message: &RawMessage) -> i64 {
 fn position(id: &MessageIdData) -> (u64, u64, i32) {
     let batch_index = id.batch_size.and(id.batch_index);
     (id.ledger_id, id.entry_id, batch_index.unwrap_or(i32::MAX))
+}
+
+/// Waits for `event`, and holds the requests of the application, because the broker ignores the acks
+/// of a closed consumer. With `no_connection`, those who ask for the connection get an error now.
+///
+/// Returns `None` if the application drops the consumer first.
+async fn hold_requests<T, Exe: Executor>(
+    event: impl Future<Output = T>,
+    no_connection: bool,
+    engine_rx: &mut mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
+    held_requests: &mut VecDeque<InternalEngineMessage<Exe>>,
+) -> Option<T> {
+    pin_mut!(event);
+    let mut requests = std::mem::take(held_requests);
+    loop {
+        if no_connection {
+            // Without an answer, `TopicConsumer::connection` fails. It must not get the old
+            // connection: if that still works, `close()` succeeds, and the consumer subscribes again.
+            requests.retain(|r| !matches!(r, InternalEngineMessage::GetConnection(_)));
+        }
+        held_requests.append(&mut requests);
+        match select(event.as_mut(), engine_rx.next()).await {
+            Either::Left((result, _)) => return Some(result),
+            Either::Right((Some(request), _)) => requests.push_back(request),
+            Either::Right((None, _)) => return None,
+        }
+    }
+}
+
+/// Runs one attempt to subscribe again, and holds the requests of the application meanwhile.
+async fn subscribe_and_hold<T, Exe: Executor>(
+    client: &Pulsar<Exe>,
+    subscribe: impl Future<Output = Result<T, Error>>,
+    engine_rx: &mut mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
+    held_requests: &mut VecDeque<InternalEngineMessage<Exe>>,
+) -> Result<T, Error> {
+    let limit = client.operation_retry_options.operation_timeout;
+    pin_mut!(subscribe);
+
+    // After a short interruption, who asks for the connection gets the new one. But for example
+    // closing the consumer must not wait until a broker has the topic again.
+    let short = async {
+        let limit = client.executor.delay(limit);
+        pin_mut!(limit);
+        match select(subscribe.as_mut(), limit).await {
+            Either::Left((subscribed, _)) => Some(subscribed),
+            Either::Right(_) => None,
+        }
+    };
+    let subscribed = match hold_requests(short, false, engine_rx, held_requests).await {
+        Some(None) => hold_requests(subscribe.as_mut(), true, engine_rx, held_requests).await,
+        subscribed => subscribed.flatten(),
+    };
+    if let Some(subscribed) = subscribed {
+        return subscribed;
+    }
+
+    // The application dropped the consumer. Its last acks can still go out, but not after the
+    // operation timeout.
+    let limit = client.executor.delay(limit);
+    pin_mut!(limit);
+    match select(subscribe, limit).await {
+        Either::Left((subscribed, _)) => subscribed,
+        Either::Right(_) => Err(ConsumerError::Closed.into()),
+    }
 }
 
 #[async_trait::async_trait]
@@ -217,9 +283,11 @@ pub struct ConsumerEngine<Exe: Executor> {
     pub(super) oldest_generation: Arc<AtomicU64>,
     /// requests from the application, which ends them by dropping the consumer
     engine_rx: mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
+    /// requests from the time of a reconnection, which come before those in `engine_rx`
+    held_requests: VecDeque<InternalEngineMessage<Exe>>,
     /// requests from the redelivery tickers
-    ticks_rx: mpsc::UnboundedReceiver<InternalEngineMessage<Exe>>,
-    ticks_tx: UnboundedSender<InternalEngineMessage<Exe>>,
+    ticks_rx: mpsc::Receiver<InternalEngineMessage<Exe>>,
+    ticks_tx: mpsc::Sender<InternalEngineMessage<Exe>>,
     batch_size: u32,
     remaining_messages: i64,
     unacked_message_redelivery_delay: Option<Duration>,
@@ -261,7 +329,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         dead_letter_policy: Option<DeadLetterPolicy>,
         options: ConsumerOptions,
     ) -> ConsumerEngine<Exe> {
-        let (ticks_tx, ticks_rx) = mpsc::unbounded();
+        // without room, or the ticks of a long reconnection would come all at once after it
+        let (ticks_tx, ticks_rx) = mpsc::channel(0);
         ConsumerEngine {
             client,
             connection,
@@ -278,6 +347,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             batch_acks: BatchAckTracker::default(),
             oldest_generation: Arc::default(),
             engine_rx,
+            held_requests: VecDeque::new(),
             ticks_rx,
             ticks_tx,
             batch_size,
@@ -304,12 +374,11 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
     /// the consumer.
     fn start_unacked_redelivery_ticker(&self) -> Result<(), ()> {
         let mut ticks_tx = self.ticks_tx.clone();
-        let mut interval = self
-            .client
-            .executor
-            .interval(UNACKED_REDELIVERY_TICK_INTERVAL);
+        let executor = self.client.executor.clone();
         self.client.executor.spawn(Box::pin(async move {
-            while interval.next().await.is_some() {
+            // not an interval, which makes up for the ticks that it missed
+            loop {
+                executor.delay(UNACKED_REDELIVERY_TICK_INTERVAL).await;
                 if ticks_tx
                     .send(InternalEngineMessage::UnackedRedelivery)
                     .await
@@ -346,6 +415,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 }
             }
 
+            if let Some(request) = self.held_requests.pop_front() {
+                return Poll::Ready(InternalEngineEvent::EngineMessage(Some(request)));
+            }
             if let Poll::Ready(request) = self.engine_rx.poll_next_unpin(cx) {
                 return Poll::Ready(InternalEngineEvent::EngineMessage(request));
             }
@@ -406,6 +478,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 .map_err(|()| Error::Executor)?;
         }
 
+        // The reconnection goes on the heap, because its future is large, and three calls need a lot
+        // of stack in a debug build.
         loop {
             if !self.connection.is_valid() {
                 // the error may already have been taken by another consumer sharing the
@@ -415,9 +489,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     self.connection.id(),
                     self.connection.error()
                 );
-                self.reconnect_or_report().await?;
+                Box::pin(self.reconnect_or_report()).await?;
             } else if self.reconnect_requested {
-                self.reconnect_or_report().await?;
+                Box::pin(self.reconnect_or_report()).await?;
             }
 
             // In the casual workflow, we use the `batch_size` as a maximum number that we could
@@ -455,7 +529,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     Ok(()) => {}
                     Err(ConnectionError::Disconnected) => {
                         debug!("consumer engine: consumer connection disconnected, trying to reconnect");
-                        self.reconnect_or_report().await?;
+                        Box::pin(self.reconnect_or_report()).await?;
                         continue;
                     }
                     // we don't need to handle the SlowDown error, since send_flow waits on the
@@ -1388,13 +1462,53 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
     }
 
-    /// Reconnects; on failure, the error is delivered to the application (which would
-    /// otherwise only see the end of the stream) before the engine stops.
+    /// Reconnects, and tries again after a pause if the connection fails. If the broker refuses the
+    /// consumer or the retries are exhausted, the error is delivered to the application (which
+    /// would otherwise only see the end of the stream) before the engine stops.
     async fn reconnect_or_report(&mut self) -> Result<(), Error> {
-        match self.reconnect().await {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.report(e).await),
+        self.reconnect_requested = false;
+        debug!("reconnecting consumer for topic: {}", self.topic);
+
+        // send CloseConsumer to server
+        // remove our resolver from the Connection consumers BTreeMap,
+        // stopping the current Message source
+        if let Err(e) = self.connection.sender().close_consumer(self.id).await {
+            error!(
+                "could not close consumer {:?}({}) for topic {}: {:?}",
+                self.name, self.id, self.topic, e
+            );
         }
+        // should have logged "rx terminated" by now
+
+        let mut current_retries = 0;
+        loop {
+            let error = match self.reconnect(&mut current_retries).await {
+                Ok(()) => return Ok(()),
+                // the application dropped the consumer
+                Err(error @ Error::Consumer(ConsumerError::Closed)) => return Err(error),
+                Err(error) => error,
+            };
+            let options = &self.client.operation_retry_options;
+            if !error.is_temporary() || !options.allow_retry(current_retries) {
+                return Err(self.report(error).await);
+            }
+            error!(
+                "could not reconnect consumer {}: {error}, trying again after {:?} (max_retries = {:?})",
+                self.debug_format(),
+                options.retry_delay,
+                options.max_retries
+            );
+            self.pause_reconnection(options.retry_delay).await?;
+            current_retries += 1;
+        }
+    }
+
+    /// Waits before the next attempt to reconnect. Who asks for the connection gets an error.
+    async fn pause_reconnection(&mut self, pause: Duration) -> Result<(), Error> {
+        let pause = self.client.executor.delay(pause);
+        hold_requests(pause, true, &mut self.engine_rx, &mut self.held_requests)
+            .await
+            .ok_or(Error::Consumer(ConsumerError::Closed))
     }
 
     /// Sends the error to the consumer, after the messages that still wait for its receive queue.
@@ -1414,43 +1528,41 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn reconnect(&mut self) -> Result<(), Error> {
-        self.reconnect_requested = false;
-        debug!("reconnecting consumer for topic: {}", self.topic);
-
-        // send CloseConsumer to server
-        // remove our resolver from the Connection consumers BTreeMap,
-        // stopping the current Message source
-        if let Err(e) = self.connection.sender().close_consumer(self.id).await {
-            error!(
-                "could not close consumer {:?}({}) for topic {}: {:?}",
-                self.name, self.id, self.topic, e
-            );
-        }
-        // should have logged "rx terminated" by now
-
-        let broker_address = self.client.lookup_topic(&self.topic).await?;
-
+    async fn reconnect(&mut self, current_retries: &mut u32) -> Result<(), Error> {
         let sent_again = self.new_subscription_goes_on();
-        if sent_again {
-            // Only now, so that the application can go on with its messages while no broker has the
-            // topic. But before the subscription, or it gets some of them now and then again.
-            self.oldest_generation
-                .store(self.batch_acks.generation() + 1, Ordering::Release);
-        }
-
-        let messages = retry_subscribe_consumer_without_flow(
-            &self.client,
-            &mut self.connection,
-            broker_address,
-            &self.topic,
-            &self.subscription,
-            self.sub_type,
-            self.id,
-            &self.name,
-            &self.options,
-        )
-        .await?;
+        let Self {
+            client,
+            connection,
+            topic,
+            oldest_generation,
+            batch_acks,
+            engine_rx,
+            held_requests,
+            ..
+        } = self;
+        let subscribe = async {
+            let broker_address = client.lookup_topic(&*topic).await?;
+            if sent_again {
+                // Only now, so that the application can go on with its messages while no broker has
+                // the topic. But before the subscription, or it gets some of them now and then
+                // again.
+                oldest_generation.store(batch_acks.generation() + 1, Ordering::Release);
+            }
+            retry_subscribe_consumer_without_flow(
+                client,
+                connection,
+                broker_address,
+                topic,
+                &self.subscription,
+                self.sub_type,
+                self.id,
+                &self.name,
+                &self.options,
+                current_retries,
+            )
+            .await
+        };
+        let messages = subscribe_and_hold(client, subscribe, engine_rx, held_requests).await?;
 
         let old_messages = self.messages_rx.replace(messages);
         if sent_again {
@@ -1470,7 +1582,10 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         if sent_again {
             // The application did not wait: handle its requests from the time of the reconnection
             // too. Before the end of the old generation, because an ack can complete a batch.
-            while let Some(Some(request)) = self.engine_rx.next().now_or_never() {
+            while let Some(request) = match self.held_requests.pop_front() {
+                Some(request) => Some(request),
+                None => self.engine_rx.next().now_or_never().flatten(),
+            } {
                 self.handle_ack_opt(Some(request)).await;
             }
         }
@@ -1668,8 +1783,8 @@ mod tests {
     ) -> (
         ConsumerEngine<crate::TokioExecutor>,
         mpsc::Receiver<InternalMessageIdDataResult>,
-        UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
-        UnboundedSender<RawMessage>,
+        mpsc::UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
+        mpsc::UnboundedSender<RawMessage>,
     ) {
         idle_engine_on("pulsar://127.0.0.1:6650", receiver_queue_size).await
     }
@@ -1685,8 +1800,8 @@ mod tests {
     ) -> (
         ConsumerEngine<crate::TokioExecutor>,
         mpsc::Receiver<InternalMessageIdDataResult>,
-        UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
-        UnboundedSender<RawMessage>,
+        mpsc::UnboundedSender<InternalEngineMessage<crate::TokioExecutor>>,
+        mpsc::UnboundedSender<RawMessage>,
     ) {
         let client: Pulsar<_> = Pulsar::builder(url, crate::TokioExecutor)
             .build()
@@ -1873,7 +1988,7 @@ mod tests {
         // a reader keeps both, and the new subscription gets both again
         engine.received.push_back(damaged_batch(1));
         engine.received.push_back(batch_of_three(2));
-        engine.reconnect().await.unwrap();
+        engine.reconnect_or_report().await.unwrap();
         engine.received.push_back(damaged_batch(1));
         engine.received.push_back(batch_of_three(2));
         // The broker gets the acks in order, so an ack of another entry shows what came before it.
@@ -1930,7 +2045,7 @@ mod tests {
                     .unwrap();
             }
 
-            engine.reconnect().await.unwrap();
+            engine.reconnect_or_report().await.unwrap();
 
             let entry_ids = engine.received.iter().map(|message| {
                 let command = message.command.message.as_ref().unwrap();
@@ -2026,7 +2141,7 @@ mod tests {
             engine.received.push_back(batch(1));
             engine.received.push_back(batch(2));
             for _ in 0..2 {
-                engine.reconnect().await.unwrap();
+                engine.reconnect_or_report().await.unwrap();
                 engine.received.push_back(batch(2));
             }
 
@@ -2290,7 +2405,7 @@ mod tests {
             };
             engine.ack(message(0), Some(0), false).await;
             engine.ack(message(1), Some(0), false).await;
-            engine.reconnect().await.unwrap();
+            engine.reconnect_or_report().await.unwrap();
 
             // a seek can be the reason, and then the application wants the whole batch again
             engine.ack(message(2), Some(0), false).await;
