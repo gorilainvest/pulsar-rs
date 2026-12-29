@@ -193,7 +193,7 @@ pub struct ConnectionManager<Exe: Executor> {
     pub(crate) auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
     pub(crate) executor: Arc<Exe>,
     connections: Arc<Connections<Exe>>,
-    connection_retry_options: ConnectionRetryOptions,
+    pub(crate) connection_retry_options: ConnectionRetryOptions,
     pub(crate) operation_retry_options: OperationRetryOptions,
     pub(crate) tls_options: TlsOptions,
     certificate_chain: Vec<Certificate>,

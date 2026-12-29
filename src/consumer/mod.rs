@@ -5079,6 +5079,87 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_does_not_flood_a_broker_that_ends_each_connection() {
+        use crate::test_utils::Answer;
+
+        let start = std::time::Instant::now();
+        let (_consumer, broker) = reconnecting_consumer(None, |_, command| match &command.flow {
+            Some(_) => Answer::CloseConnection,
+            None => Answer::Usual,
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let reconnections = reconnections(&broker);
+        // short pauses first, then one retry delay each
+        let expected = 5 + start.elapsed().as_millis() as usize / 100;
+        assert!(reconnections <= expected, "{reconnections} reconnections");
+        assert!(reconnections > 3, "the consumer does not go on");
+    }
+
+    /// The first connection ends soon after the subscription, so there is a pause before the next.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn requests_during_the_pause_after_an_early_end_reach_the_broker() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| match &command.flow {
+            Some(flow) if connection == 0 => {
+                Answer::Bytes(entry_on_the_wire(flow.consumer_id, 0, None))
+            }
+            _ if command.ack.is_some() => Answer::Bytes(vec![]),
+            _ => Answer::Usual,
+        })
+        .await;
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_connection_retry_options(crate::ConnectionRetryOptions {
+                min_backoff: Duration::from_millis(500),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 10, None).await;
+        let message = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        let connection = client.manager.get_base_connection().await.unwrap();
+        connection.sender().simulate_writer_failure();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        consumer.ack(&message.unwrap()).await.unwrap();
+        let checked = consumer.check_connection().await;
+        checked.expect("not the new connection");
+        let connection = client.manager.get_base_connection().await.unwrap();
+        connection.sender().simulate_writer_failure();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // the pause is longer now, and the last ack still goes out
+        let acks = || broker.commands(|c| c.ack.clone()).len();
+        let before = acks();
+        let last = proto::MessageIdData {
+            ledger_id: 1,
+            entry_id: 1,
+            ..Default::default()
+        };
+        consumer.ack_with_id("topic", last).await.unwrap();
+        drop(consumer);
+        let last_ack = async {
+            while acks() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let last_ack = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, last_ack).await;
+        last_ack.expect("the last ack is lost");
+    }
+
     /// The usual answers, but no broker has the topic yet, so a lookup goes on without an end.
     #[cfg(any(
         feature = "tokio-runtime",
