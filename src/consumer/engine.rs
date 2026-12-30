@@ -1294,10 +1294,29 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     use std::io::Read;
 
                     let mut decompressed_payload = Vec::new();
-                    let mut decoder = snap::read::FrameDecoder::new(&payload.data[..]);
-                    decoder
-                        .read_to_end(&mut decompressed_payload)
-                        .map_err(ConsumerError::Io)?;
+                    // Older versions of this client wrote the framed format, which is empty for an
+                    // empty message. A raw block is never empty and cannot start like this.
+                    if payload.data.is_empty()
+                        || payload.data.starts_with(b"\xff\x06\x00\x00sNaPpY")
+                    {
+                        snap::read::FrameDecoder::new(&payload.data[..])
+                            .read_to_end(&mut decompressed_payload)
+                            .map_err(ConsumerError::Io)?;
+                    } else {
+                        // the block says how much memory it needs, so compare that before using it
+                        let size = snap::raw::decompress_len(&payload.data)
+                            .map_err(|e| ConsumerError::Io(e.into()))?;
+                        let expected = payload.metadata.uncompressed_size() as usize;
+                        if size != expected {
+                            return Err(ConsumerError::Io(std::io::Error::other(format!(
+                                "a Snappy block of {size} bytes, but the message has {expected}"
+                            )))
+                            .into());
+                        }
+                        decompressed_payload = snap::raw::Decoder::new()
+                            .decompress_vec(&payload.data)
+                            .map_err(|e| ConsumerError::Io(e.into()))?;
+                    }
 
                     payload.data = decompressed_payload;
                     payload
