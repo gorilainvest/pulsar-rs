@@ -724,28 +724,27 @@ mod tests {
         assert_matches!(error, PulsarError::Producer(ProducerError::Closed));
     }
 
-    /// As in the Java client. The messages that are too large never leave the client.
+    /// The messages that are too large never leave the client.
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn flush_returns_the_error_of_the_last_batch_once() {
+    async fn flush_returns_the_first_error_since_the_last_one() {
         let pulsar = test_utils::new_pulsar().await;
         let topic = format!("test_flush_error_{}", rand::random::<u32>());
         let too_large = "x".repeat(6_000_000);
-        for (case, batch_size, messages, fails) in [
-            ("the flush sends it", 100, vec!["0", &too_large], true),
-            ("it was full before", 2, vec!["0", &too_large], true),
-            ("the next one works", 2, vec!["0", &too_large, "1"], false),
+        for (case, batch_size, messages) in [
+            ("the flush sends it", 100, vec!["0", &too_large]),
+            ("it was full before", 2, vec!["0", &too_large]),
+            ("the next one works", 2, vec!["0", &too_large, "1"]),
         ] {
             let mut producer =
                 create_batched_producer(pulsar.clone(), &topic, Some(batch_size), None, None).await;
             let mut send_futures = send_messages(&mut producer, messages).await;
             match producer.send_batch().await {
-                Err(PulsarError::Producer(ProducerError::Batch(_))) if fails => {}
-                Ok(()) if !fails => {}
+                Err(PulsarError::Producer(ProducerError::Batch(_))) => {}
                 result => panic!("{case}: {result:?}"),
             }
             let error = send_futures.swap_remove(1).await.err().unwrap();
@@ -754,6 +753,63 @@ mod tests {
             let result = producer.send_batch().await;
             assert!(result.is_ok(), "{case}, second flush: {result:?}");
         }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_dropped_flush_leaves_the_error_for_the_next_one() {
+        use futures::FutureExt;
+
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("test_flush_dropped_{}", rand::random::<u32>());
+        let too_large = "x".repeat(6_000_000);
+        // the batch is full before the flush, or the flush sends it
+        for batch_size in [2, 100] {
+            let mut producer =
+                create_batched_producer(pulsar.clone(), &topic, Some(batch_size), None, None).await;
+            let _send_futures = send_messages(&mut producer, vec!["0", &too_large]).await;
+            // the request is in the queue, but nothing has read it
+            assert!(producer.send_batch().now_or_never().is_none());
+
+            match producer.send_batch().await {
+                Err(PulsarError::Producer(ProducerError::Batch(_))) => {}
+                result => panic!("batch size {batch_size}: {result:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_dropped_flush_leaves_the_error_of_a_partition_that_was_done() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("test_flush_dropped_parts_{}", rand::random::<u32>());
+        test_utils::create_partitioned_topic("public", "default", &topic, 2).await;
+        let mut producer =
+            create_batched_producer(pulsar.clone(), &topic, Some(100), None, None).await;
+        // one for each partition, and the first one fails without the broker
+        let too_large = "x".repeat(6_000_000);
+        let mut send_futures = send_messages(&mut producer, vec![&too_large, "0"]).await;
+        {
+            let flush = producer.send_batch();
+            futures::pin_mut!(flush);
+            while send_futures[0].0.try_recv().unwrap().is_none() {
+                assert!(futures::poll!(flush.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+            // it gets the answer of the first one, and still waits for the other
+            assert!(futures::poll!(flush.as_mut()).is_pending());
+        }
+
+        let error = producer.send_batch().await.err().unwrap();
+        assert_matches!(error, PulsarError::Producer(ProducerError::Batch(_)));
     }
 
     async fn create_batched_producer<Exe>(
