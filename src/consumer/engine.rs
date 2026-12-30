@@ -48,6 +48,10 @@ const DEAD_LETTER_PAUSE: Duration = Duration::from_secs(1);
 const MAX_DEAD_LETTER_PAUSE: Duration = Duration::from_secs(5 * 60);
 const SYSTEM_PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
 const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
+/// The magic number of the framed Snappy format: the type of the first chunk (`ff`), its length
+/// (6, in 3 bytes) and its content.
+#[cfg(feature = "snap")]
+const SNAPPY_FRAMED_MAGIC: &[u8] = b"\xff\x06\x00\x00sNaPpY";
 
 /// The flow permits that a broker message uses: one for each message of a batch.
 fn permits_used(message: &RawMessage) -> i64 {
@@ -1296,9 +1300,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     let mut decompressed_payload = Vec::new();
                     // Older versions of this client wrote the framed format, which is empty for an
                     // empty message. A raw block is never empty and cannot start like this.
-                    if payload.data.is_empty()
-                        || payload.data.starts_with(b"\xff\x06\x00\x00sNaPpY")
-                    {
+                    if payload.data.is_empty() || payload.data.starts_with(SNAPPY_FRAMED_MAGIC) {
                         snap::read::FrameDecoder::new(&payload.data[..])
                             .read_to_end(&mut decompressed_payload)
                             .map_err(ConsumerError::Io)?;
