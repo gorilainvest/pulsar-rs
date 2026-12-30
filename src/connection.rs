@@ -370,13 +370,14 @@ impl SerialId {
 /// behavior to apply.
 #[derive(Debug, Clone, Copy)]
 enum SendChannel {
-    /// Unbounded control plane. Used for every command other than producer
-    /// `Send` (Ping, Pong, Ack, Flow, Lookup, AuthChallenge, Subscribe and
-    /// its close, GetTopicsOfNamespace, etc.). Never blocks; only fails if
-    /// the sink task has exited.
+    /// Unbounded control plane. Used for every command that does not have to
+    /// stay behind the messages of a producer (Ping, Pong, Ack, Flow, Lookup,
+    /// AuthChallenge, Subscribe and its close, GetTopicsOfNamespace, etc.).
+    /// Never blocks; only fails if the sink task has exited.
     Control,
-    /// Bounded data plane: wait until there is room. Used by `Connection::send`
-    /// when the caller opts into producer-side backpressure.
+    /// Bounded data plane: wait until there is room, without a time limit. Used
+    /// by `Connection::send` when the caller opts into producer-side
+    /// backpressure, and to close a producer after its messages.
     DataBlocking,
     /// Bounded data plane: return `ConnectionError::SlowDown` if the channel
     /// is full. Used by `Connection::send` when the caller wants to react to
@@ -638,7 +639,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         .await
     }
 
-    /// Closes a producer without waiting for the answer of the broker.
+    /// Closes a producer at once, before the messages that still wait in the outbound queue, and
+    /// without waiting for the answer of the broker.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub(crate) fn abandon_producer(&self, producer_id: u64) {
         let request_id = self.request_id.get();
@@ -672,17 +674,20 @@ impl<Exe: Executor> ConnectionSender<Exe> {
         let _ = self.control_tx.try_send(close);
     }
 
+    /// Closes a producer after its messages: the broker closes the whole connection if one of them
+    /// comes after the close. Waits for room in their queue, then returns the answer to wait for.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn close_producer(
         &self,
         producer_id: u64,
-    ) -> Result<proto::CommandSuccess, ConnectionError> {
+    ) -> Result<impl Future<Output = Result<proto::CommandSuccess, ConnectionError>>, ConnectionError>
+    {
         let request_id = self.request_id.get();
         let msg = messages::close_producer(producer_id, request_id);
-        self.send_message(msg, RequestKey::RequestId(request_id), |resp| {
-            resp.command.success
-        })
-        .await
+        let key = RequestKey::RequestId(request_id);
+        let via = SendChannel::DataBlocking;
+        self.send_message_non_blocking(msg, key, |resp| resp.command.success, via)
+            .await
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -881,8 +886,8 @@ impl<Exe: Executor> ConnectionSender<Exe> {
     where
         F: FnOnce(Message) -> Option<R> + 'static,
     {
-        // RPCs other than CommandSend go through the unbounded control channel so they are
-        // never throttled by producer-side backpressure on the bounded data channel.
+        // RPCs that need no order with the messages go through the unbounded control channel, so
+        // they are never throttled by producer-side backpressure on the bounded data channel.
         self.send_message_non_blocking(msg, key, extract, SendChannel::Control)
             .await?
             .await
