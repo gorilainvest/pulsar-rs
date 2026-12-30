@@ -49,6 +49,9 @@ impl Default for CompressionZstd {
 }
 
 /// Options of the [snappy](http://google.github.io/snappy/) algorithm
+///
+/// Messages are written as a raw block, which all Pulsar clients can read. Older versions of this
+/// client can only read the framed format, so update the consumers before the producers.
 #[cfg(feature = "snap")]
 #[derive(Default, Clone, Copy, Debug)]
 pub struct CompressionSnappy {

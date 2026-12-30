@@ -2379,6 +2379,48 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 20).await;
     }
 
+    /// What a consumer gets for a message with this payload.
+    #[cfg(all(
+        any(feature = "flate2", feature = "snap"),
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn receive_compressed(
+        compression: proto::CompressionType,
+        data: &'static [u8],
+        uncompressed_size: u32,
+    ) -> Result<String, String> {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        let broker = FakeBroker::start(move |_, command| match &command.flow {
+            Some(flow) => Answer::Bytes(encode(crate::message::Message {
+                command: message_command(flow.consumer_id, 1),
+                payload: Some(Ok(Payload {
+                    metadata: proto::MessageMetadata {
+                        compression: Some(compression as i32),
+                        uncompressed_size: Some(uncompressed_size),
+                        ..Default::default()
+                    },
+                    data: data.to_vec(),
+                })),
+            })),
+            None => Answer::Usual,
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut consumer: Consumer<String, _> = batch_consumer(&client, "topic", SubType::Shared)
+            .build()
+            .await
+            .unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await?;
+        Ok(msg.deserialize().unwrap())
+    }
+
     /// The Java client ends the stream without an end marker. The first bytes are from
     /// `TestJavaCompatibility` of the Go client, which got them from the Java client.
     #[tokio::test]
@@ -2391,8 +2433,6 @@ mod tests {
         )
     ))]
     async fn a_zlib_message_without_an_end_marker_is_decompressed() {
-        use crate::test_utils::{encode, Answer, FakeBroker};
-
         const FROM_JAVA: &[u8] = b"\x78\x9c\xca\x48\xcd\xc9\xc9\x07\x00\x00\x00\xff\xff";
         const COMPLETE: &[u8] = b"\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15";
         for (case, data, uncompressed_size, expected) in [
@@ -2405,36 +2445,54 @@ mod tests {
                 Some("hello"),
             ),
         ] {
-            let broker = FakeBroker::start(move |_, command| match &command.flow {
-                Some(flow) => Answer::Bytes(encode(crate::message::Message {
-                    command: message_command(flow.consumer_id, 1),
-                    payload: Some(Ok(Payload {
-                        metadata: proto::MessageMetadata {
-                            compression: Some(proto::CompressionType::Zlib as i32),
-                            uncompressed_size: Some(uncompressed_size),
-                            ..Default::default()
-                        },
-                        data: data.to_vec(),
-                    })),
-                })),
-                None => Answer::Usual,
-            })
-            .await;
-            let builder = Pulsar::builder(&broker.url, TokioExecutor);
-            let client: Pulsar<_> = builder.build().await.unwrap();
-            let mut consumer: Consumer<String, _> =
-                batch_consumer(&client, "topic", SubType::Shared)
-                    .build()
-                    .await
-                    .unwrap();
-
-            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
-            match (msg, expected) {
-                (Ok(msg), Some(text)) => assert_eq!(msg.deserialize().unwrap(), text, "{case}"),
+            let zlib = proto::CompressionType::Zlib;
+            match (
+                receive_compressed(zlib, data, uncompressed_size).await,
+                expected,
+            ) {
+                (Ok(text), Some(expected)) => assert_eq!(text, expected, "{case}"),
                 (Err(error), None) => {
                     assert!(error.starts_with("consumer error"), "{case}: {error}")
                 }
-                (msg, _) => panic!("{case}: {:?}", msg.map(|msg| msg.payload)),
+                (msg, _) => panic!("{case}: {msg:?}"),
+            }
+        }
+    }
+
+    /// All other clients write a raw block. The bytes from Java are from `TestJavaCompatibility`
+    /// of the Go client. Topics can still have the framed format of older versions of this client.
+    #[tokio::test]
+    #[cfg(all(
+        feature = "snap",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn both_snappy_formats_are_decompressed() {
+        const FROM_JAVA: &[u8] = b"\x05\x10hello";
+        const FRAMED: &[u8] = b"\xff\x06\x00\x00sNaPpY\x01\x09\x00\x00\xbb\x1f\x1c\x19hello";
+        for (case, data, uncompressed_size, expected) in [
+            ("from Java", FROM_JAVA, 5, Some("hello")),
+            ("framed", FRAMED, 5, Some("hello")),
+            ("empty", b"\x00", 0, Some("")),
+            ("framed and empty", b"", 0, Some("")),
+            ("another size than the message", FROM_JAVA, 4, None),
+        ] {
+            let snappy = proto::CompressionType::Snappy;
+            match (
+                receive_compressed(snappy, data, uncompressed_size).await,
+                expected,
+            ) {
+                (Ok(text), Some(expected)) => assert_eq!(text, expected, "{case}"),
+                (Err(error), None) => {
+                    assert!(
+                        error.contains("a Snappy block of 5 bytes"),
+                        "{case}: {error}"
+                    )
+                }
+                (msg, _) => panic!("{case}: {msg:?}"),
             }
         }
     }

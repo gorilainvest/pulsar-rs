@@ -895,16 +895,9 @@ fn compress_message(
         }
         #[cfg(feature = "snap")]
         Some(Compression::Snappy(..)) => {
-            use std::io::Write;
-
-            let mut compressed_payload = Vec::new();
-            {
-                let mut encoder = snap::write::FrameEncoder::new(&mut compressed_payload);
-                encoder
-                    .write_all(&message.payload[..])
-                    .map_err(ProducerError::Io)?;
-                encoder.flush().map_err(ProducerError::Io)?;
-            }
+            let compressed_payload = snap::raw::Encoder::new()
+                .compress_vec(&message.payload)
+                .map_err(|e| ProducerError::Io(e.into()))?;
 
             message.uncompressed_size = Some(message.payload.len() as u32);
             message.payload = compressed_payload;
@@ -2001,6 +1994,25 @@ pub(crate) mod tests {
             }
             other => panic!("unexpected error variant: {:?}", other),
         }
+    }
+
+    /// The bytes are the ones of the Java client, from `TestJavaCompatibility` of the Go client. A
+    /// round trip would also pass with a format that no other client can read.
+    #[test]
+    #[cfg(feature = "snap")]
+    fn snappy_is_written_as_the_other_clients_do() {
+        let message = ProducerMessage {
+            payload: b"hello".to_vec(),
+            ..Default::default()
+        };
+        let snappy = Some(Compression::Snappy(Default::default()));
+        let message = compress_message(message, &snappy).unwrap();
+        assert_eq!(message.payload, b"\x05\x10hello");
+        assert_eq!(message.uncompressed_size, Some(5));
+        assert_eq!(
+            message.compression,
+            Some(proto::CompressionType::Snappy as i32)
+        );
     }
 
     #[test]
