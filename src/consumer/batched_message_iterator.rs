@@ -65,6 +65,7 @@ impl Iterator for BatchedMessageIterator {
                 partition_key_b64_encoded: batched_message.metadata.partition_key_b64_encoded,
                 ordering_key: batched_message.metadata.ordering_key,
                 event_time: batched_message.metadata.event_time,
+                null_value: batched_message.metadata.null_value,
                 ..self.metadata.clone()
             };
 
@@ -84,6 +85,63 @@ impl Iterator for BatchedMessageIterator {
 mod tests {
     use super::*;
     use crate::message::proto::SingleMessageMetadata;
+
+    /// The metadata that the application gets for each message of a batch.
+    fn unbatched(batch: Metadata, messages: &[SingleMessageMetadata]) -> Vec<Metadata> {
+        let mut data = Vec::new();
+        for metadata in messages {
+            let message = BatchedMessage {
+                metadata: metadata.clone(),
+                payload: vec![],
+            };
+            message.serialize(&mut data);
+        }
+        let metadata = Metadata {
+            num_messages_in_batch: Some(messages.len() as i32),
+            ..batch
+        };
+        BatchedMessageIterator::new(MessageIdData::default(), Payload { metadata, data })
+            .unwrap()
+            .map(|(_, payload)| payload.metadata)
+            .collect()
+    }
+
+    /// Java, C++ and Go copy the key of the first message to the batch.
+    #[test]
+    fn a_message_without_a_key_does_not_get_the_one_of_its_batch() {
+        let batch = Metadata {
+            partition_key: Some("a".into()),
+            ordering_key: Some(b"o".to_vec()),
+            event_time: Some(7),
+            ..Default::default()
+        };
+        let with_key = SingleMessageMetadata {
+            partition_key: Some("a".into()),
+            ..Default::default()
+        };
+        let messages = unbatched(batch, &[with_key, SingleMessageMetadata::default()]);
+        let own = messages
+            .into_iter()
+            .map(|m| (m.partition_key, m.ordering_key, m.event_time));
+        assert_eq!(
+            own.collect::<Vec<_>>(),
+            [(Some("a".to_owned()), None, None), (None, None, None)]
+        );
+    }
+
+    #[test]
+    fn a_null_value_in_a_batch_is_still_null() {
+        let null = SingleMessageMetadata {
+            null_value: Some(true),
+            ..Default::default()
+        };
+        let messages = unbatched(
+            Metadata::default(),
+            &[null, SingleMessageMetadata::default()],
+        );
+        let nulls = messages.iter().map(|m| m.null_value());
+        assert_eq!(nulls.collect::<Vec<_>>(), [true, false]);
+    }
 
     #[test]
     fn per_message_b64_flag_not_taken_from_batch_envelope() {

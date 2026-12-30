@@ -2379,6 +2379,66 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 20).await;
     }
 
+    /// The Java client ends the stream without an end marker. The first bytes are from
+    /// `TestJavaCompatibility` of the Go client, which got them from the Java client.
+    #[tokio::test]
+    #[cfg(all(
+        feature = "flate2",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn a_zlib_message_without_an_end_marker_is_decompressed() {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        const FROM_JAVA: &[u8] = b"\x78\x9c\xca\x48\xcd\xc9\xc9\x07\x00\x00\x00\xff\xff";
+        const COMPLETE: &[u8] = b"\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15";
+        for (case, data, uncompressed_size, expected) in [
+            ("from Java", FROM_JAVA, 5, Some("hello")),
+            ("cut off", FROM_JAVA, 6, None),
+            (
+                "complete, but the size is wrong",
+                COMPLETE,
+                3,
+                Some("hello"),
+            ),
+        ] {
+            let broker = FakeBroker::start(move |_, command| match &command.flow {
+                Some(flow) => Answer::Bytes(encode(crate::message::Message {
+                    command: message_command(flow.consumer_id, 1),
+                    payload: Some(Ok(Payload {
+                        metadata: proto::MessageMetadata {
+                            compression: Some(proto::CompressionType::Zlib as i32),
+                            uncompressed_size: Some(uncompressed_size),
+                            ..Default::default()
+                        },
+                        data: data.to_vec(),
+                    })),
+                })),
+                None => Answer::Usual,
+            })
+            .await;
+            let builder = Pulsar::builder(&broker.url, TokioExecutor);
+            let client: Pulsar<_> = builder.build().await.unwrap();
+            let mut consumer: Consumer<String, _> =
+                batch_consumer(&client, "topic", SubType::Shared)
+                    .build()
+                    .await
+                    .unwrap();
+
+            let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            match (msg, expected) {
+                (Ok(msg), Some(text)) => assert_eq!(msg.deserialize().unwrap(), text, "{case}"),
+                (Err(error), None) => {
+                    assert!(error.starts_with("consumer error"), "{case}: {error}")
+                }
+                (msg, _) => panic!("{case}: {:?}", msg.map(|msg| msg.payload)),
+            }
+        }
+    }
+
     /// The other clients ack such a message with `ChecksumMismatch` and go on. Ending the
     /// connection stops everything else on it, and the broker sends the same message again. The
     /// application gets only the next message.

@@ -1250,8 +1250,15 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
                     let mut d = ZlibDecoder::new(&payload.data[..]);
                     let mut decompressed_payload = Vec::new();
-                    d.read_to_end(&mut decompressed_payload)
-                        .map_err(ConsumerError::Io)?;
+                    if let Err(e) = d.read_to_end(&mut decompressed_payload) {
+                        // the Java client ends the stream without an end marker
+                        let only_the_end_is_missing = e.kind() == std::io::ErrorKind::UnexpectedEof
+                            && payload.metadata.uncompressed_size
+                                == Some(decompressed_payload.len() as u32);
+                        if !only_the_end_is_missing {
+                            return Err(ConsumerError::Io(e).into());
+                        }
+                    }
 
                     payload.data = decompressed_payload;
                     payload
