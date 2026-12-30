@@ -144,6 +144,47 @@ impl ConnectionError {
             _ => false,
         }
     }
+
+    /// The same error for another task that waits for the same connection. TLS errors only keep
+    /// their text.
+    pub(crate) fn copy(&self) -> ConnectionError {
+        match self {
+            ConnectionError::Io(e) => io::Error::new(e.kind(), e.to_string()).into(),
+            ConnectionError::SlowDown => ConnectionError::SlowDown,
+            ConnectionError::Disconnected => ConnectionError::Disconnected,
+            ConnectionError::PulsarError(kind, text) => {
+                ConnectionError::PulsarError(*kind, text.clone())
+            }
+            ConnectionError::Unexpected(e) => ConnectionError::Unexpected(e.clone()),
+            ConnectionError::Decoding(e) => ConnectionError::Decoding(e.clone()),
+            ConnectionError::Encoding(e) => ConnectionError::Encoding(e.clone()),
+            ConnectionError::SocketAddr(e) => ConnectionError::SocketAddr(e.clone()),
+            ConnectionError::UnexpectedResponse(e) => {
+                ConnectionError::UnexpectedResponse(e.clone())
+            }
+            ConnectionError::MessageTooLarge {
+                size,
+                max_message_size,
+            } => ConnectionError::MessageTooLarge {
+                size: *size,
+                max_message_size: *max_message_size,
+            },
+            ConnectionError::Tls(e) => io::Error::other(e.to_string()).into(),
+            #[cfg(any(
+                feature = "tokio-rustls-runtime-aws-lc-rs",
+                feature = "tokio-rustls-runtime-ring",
+                feature = "async-std-rustls-runtime-aws-lc-rs",
+                feature = "async-std-rustls-runtime-ring",
+            ))]
+            ConnectionError::DnsName(_) => {
+                ConnectionError::DnsName(rustls::pki_types::InvalidDnsNameError)
+            }
+            ConnectionError::Authentication(e) => ConnectionError::Authentication(e.clone()),
+            ConnectionError::NotFound => ConnectionError::NotFound,
+            ConnectionError::Canceled => ConnectionError::Canceled,
+            ConnectionError::Shutdown => ConnectionError::Shutdown,
+        }
+    }
 }
 
 impl From<io::Error> for ConnectionError {

@@ -1,10 +1,17 @@
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError},
+    task::Poll,
     time::{Duration, Instant},
 };
 
-use futures::{channel::oneshot, lock::Mutex};
+use futures::{
+    channel::oneshot,
+    future::{poll_fn, select, Either},
+    lock::Mutex,
+    pin_mut,
+};
 use rand::Rng;
 use url::Url;
 
@@ -172,31 +179,6 @@ fn lock<Exe: Executor>(
     connections.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Removes the `Connecting` entry of a broker when the future that opens the connection is
-/// dropped before it finishes, for example by a timeout in the application.
-///
-/// Nothing else would ever remove that entry, and every later request for the broker would wait
-/// on it. Removing it also drops the channels of the tasks that already wait, which makes them
-/// open the connection themselves.
-struct ConnectingGuard<'a, Exe: Executor> {
-    connections: &'a Connections<Exe>,
-    broker: &'a BrokerAddress,
-    finished: bool,
-}
-
-impl<Exe: Executor> Drop for ConnectingGuard<'_, Exe> {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        let mut connections = lock(self.connections);
-        if let Some(ConnectionStatus::Connecting(_)) = connections.get(self.broker) {
-            debug!("connection attempt to {} was dropped", self.broker.url);
-            connections.remove(self.broker);
-        }
-    }
-}
-
 /// Look up broker addresses for topics and partitioned topics
 ///
 /// The ConnectionManager object provides a single interface to start
@@ -213,6 +195,90 @@ pub struct ConnectionManager<Exe: Executor> {
     pub(crate) tls_options: TlsOptions,
     certificate_chain: Vec<Certificate>,
     outbound_channel_size: usize,
+}
+
+/// An attempt to open the connection to a broker. Only the attempt may change its `Connecting`
+/// entry, in which the callers wait for the result.
+///
+/// It has its own task, because a caller can stop to poll its future for a while, and the others
+/// must not wait for that. It ends when no caller waits any more. If the task is dropped with its
+/// runtime, or panics, the caller that started it gets an error, and the others look again.
+struct ConnectionAttempt<Exe: Executor> {
+    manager: ConnectionManager<Exe>,
+    broker: BrokerAddress,
+    finished: bool,
+}
+
+impl<Exe: Executor> ConnectionAttempt<Exe> {
+    async fn run(mut self) {
+        let result = {
+            let connect = self.manager.connect(&self.broker);
+            pin_mut!(connect);
+            match select(connect, self.abandoned()).await {
+                Either::Left((result, _)) => Some(result),
+                Either::Right(_) => None,
+            }
+        };
+        self.finished = true;
+        let Some(result) = result else {
+            debug!("nobody waits for the connection to {}", self.broker.url);
+            return;
+        };
+        let entry = {
+            let mut connections = lock(&self.manager.connections);
+            match &result {
+                Ok(conn) => connections.insert(
+                    self.broker.clone(),
+                    ConnectionStatus::Connected {
+                        conn: conn.clone(),
+                        last_used: Instant::now(),
+                    },
+                ),
+                Err(_) => connections.remove(&self.broker),
+            }
+        };
+        if let Some(ConnectionStatus::Connecting(waiting)) = entry {
+            let mut waiting = waiting.into_iter();
+            let first = waiting.next();
+            for tx in waiting {
+                let _ = tx.send(match &result {
+                    Ok(conn) => Ok(conn.clone()),
+                    Err(e) => Err(e.copy()),
+                });
+            }
+            if let Some(tx) = first {
+                let _ = tx.send(result);
+            }
+        }
+    }
+
+    /// Waits until no caller waits for the attempt, and removes its entry under the same lock, so
+    /// that the next caller starts a new attempt.
+    fn abandoned(&self) -> impl Future<Output = ()> + Unpin + '_ {
+        poll_fn(|cx| {
+            let mut connections = lock(&self.manager.connections);
+            if let Some(ConnectionStatus::Connecting(waiting)) = connections.get_mut(&self.broker) {
+                // each one that still waits wakes this task when it stops
+                if waiting
+                    .iter_mut()
+                    .any(|tx| tx.poll_canceled(cx).is_pending())
+                {
+                    return Poll::Pending;
+                }
+                connections.remove(&self.broker);
+            }
+            Poll::Ready(())
+        })
+    }
+}
+
+impl<Exe: Executor> Drop for ConnectionAttempt<Exe> {
+    fn drop(&mut self) {
+        if !self.finished {
+            debug!("connection attempt to {} was dropped", self.broker.url);
+            lock(&self.manager.connections).remove(&self.broker);
+        }
+    }
 }
 
 impl<Exe: Executor> ConnectionManager<Exe> {
@@ -287,7 +353,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             broker_url: format!("{}:{}", url.host_str().unwrap(), url.port().unwrap_or(6650)),
             proxy: false,
         };
-        manager.connect(broker_address).await?;
+        manager.get_connection(&broker_address).await?;
         Ok(manager)
     }
 
@@ -322,82 +388,55 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
         trace!("Looking for connection to {}...", broker.url);
         loop {
-            let rx = {
+            let (tx, rx) = oneshot::channel();
+            let is_first = {
                 let mut conns = lock(&self.connections);
                 match conns.get_mut(broker) {
-                    None => {
-                        trace!("[] no connection for {}", broker.url);
-                        None
+                    Some(ConnectionStatus::Connected { conn, last_used }) if conn.is_valid() => {
+                        trace!("[connected] returning valid connection for {}", broker.url);
+                        // Update last_used timestamp to prevent premature cleanup
+                        *last_used = Instant::now();
+                        return Ok(conn.clone());
                     }
-                    Some(ConnectionStatus::Connected { conn, last_used }) => {
-                        if conn.is_valid() {
-                            trace!("[connected] returning valid connection for {}", broker.url);
-                            // Update last_used timestamp to prevent premature cleanup
-                            *last_used = Instant::now();
-                            return Ok(conn.clone());
-                        } else {
-                            warn!("[connected] invalid connection for {}", broker.url);
-                            None
-                        }
-                    }
-                    Some(ConnectionStatus::Connecting(ref mut v)) => {
-                        let (tx, rx) = oneshot::channel();
+                    Some(ConnectionStatus::Connecting(waiting)) => {
                         debug!(
                             "[connecting...] existing pending connection to {}",
                             broker.url
                         );
-                        v.push(tx);
-                        Some(rx)
+                        waiting.push(tx);
+                        false
+                    }
+                    none_or_invalid => {
+                        info!(
+                            "{} connection, creating new for {}",
+                            none_or_invalid.map_or("No existing", |_| "Invalid"),
+                            broker.url
+                        );
+                        conns.insert(broker.clone(), ConnectionStatus::Connecting(vec![tx]));
+                        true
                     }
                 }
             };
-
-            let Some(rx) = rx else {
-                info!("No existing connection, creating new for {}", broker.url);
-                return self.connect(broker.clone()).await;
-            };
-            // an error means that the task opening the connection was dropped: look again, and
-            // open it from here if no other task does
-            if let Ok(res) = rx.await {
-                debug!("Connection found for {}", broker.url);
-                return res;
-            }
-        }
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn connect_inner(
-        &self,
-        broker: &BrokerAddress,
-    ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
-        loop {
-            let rx = match lock(&self.connections)
-                .entry(broker.clone())
-                .or_insert_with(|| ConnectionStatus::Connecting(Vec::new()))
-            {
-                ConnectionStatus::Connecting(ref mut v) if !v.is_empty() => {
-                    let (tx, rx) = oneshot::channel();
-                    v.push(tx);
-                    Some(rx)
+            if is_first {
+                let attempt = ConnectionAttempt {
+                    manager: self.clone(),
+                    broker: broker.clone(),
+                    finished: false,
+                };
+                if self.executor.spawn(Box::pin(attempt.run())).is_err() {
+                    error!("the executor could not spawn the connection attempt");
+                    return Err(ConnectionError::Shutdown);
                 }
-                _ => None,
-            };
-            let Some(rx) = rx else { break };
-            // an error means that the task opening the connection was dropped: look again
-            if let Ok(res) = rx.await {
-                return res;
+            }
+            match rx.await {
+                Ok(result) => return result,
+                // The runtime of this caller does not run tasks any more, or the attempt panicked.
+                // Another attempt would end in the same way.
+                Err(_) if is_first => return Err(ConnectionError::Canceled),
+                // the task of another caller was dropped: look again
+                Err(_) => {}
             }
         }
-
-        let mut guard = ConnectingGuard {
-            connections: &self.connections,
-            broker,
-            finished: false,
-        };
-        let res = self.open_connection(broker).await;
-        // `connect` updates the entry, without an await in between
-        guard.finished = true;
-        res
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -487,29 +526,9 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     async fn connect(
         &self,
-        broker: BrokerAddress,
+        broker: &BrokerAddress,
     ) -> Result<Arc<Connection<Exe>>, ConnectionError> {
-        let c = match self.connect_inner(&broker).await {
-            Err(e) => {
-                // the current ConnectionStatus is Connecting, containing
-                // notification channels for all the tasks waiting for the
-                // reconnection. If we delete this status, they will be
-                // notified that reconnection is canceled instead of getting
-                // stuck
-                if let Some(ConnectionStatus::Connecting(mut v)) =
-                    lock(&self.connections).remove(&broker)
-                {
-                    for tx in v.drain(..) {
-                        // we cannot clone ConnectionError so we tell other
-                        // tasks that reconnection is canceled
-                        let _ = tx.send(Err(ConnectionError::Canceled));
-                    }
-                }
-
-                return Err(e);
-            }
-            Ok(c) => c,
-        };
+        let c = self.open_connection(broker).await?;
 
         let connection_id = c.id();
         let proxy_url = if broker.proxy {
@@ -564,28 +583,6 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             error!("the executor could not spawn the keepalive future");
             return Err(ConnectionError::Shutdown);
         }
-
-        let old = lock(&self.connections).insert(
-            broker,
-            ConnectionStatus::Connected {
-                conn: c.clone(),
-                last_used: Instant::now(),
-            },
-        );
-        match old {
-            Some(ConnectionStatus::Connecting(mut v)) => {
-                //info!("was in connecting state({} waiting)", v.len());
-                for tx in v.drain(..) {
-                    let _ = tx.send(Ok(c.clone()));
-                }
-            }
-            Some(ConnectionStatus::Connected { .. }) => {
-                info!("removing old connection");
-            }
-            None => {
-                debug!("setting up new connection");
-            }
-        };
 
         Ok(c)
     }
@@ -644,12 +641,11 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     feature = "tokio-rustls-runtime-ring"
 ))]
 mod dropped_connection_tests {
-    use std::future::{poll_fn, Future};
-
-    use futures::pin_mut;
-
     use super::*;
-    use crate::{executor::TokioExecutor, test_utils::new_pulsar};
+    use crate::{
+        executor::TokioExecutor,
+        test_utils::{new_pulsar, Answer, FakeBroker},
+    };
 
     /// An address that no other test uses, so that it has no connection yet.
     fn new_broker_address() -> BrokerAddress {
@@ -690,31 +686,166 @@ mod dropped_connection_tests {
     async fn dropped_connection_attempt_does_not_block_the_next_one() {
         let manager = new_pulsar().await.manager;
 
-        // drop the attempt at every point where it waits
+        // drop the caller at every point where it waits
         for polls in 1.. {
             let broker = new_broker_address();
             let finished = drop_after(manager.get_connection(&broker), polls).await;
             assert!(get_connection(&manager, &broker).await.is_valid());
             if finished {
-                assert!(polls > 1, "the attempt was never dropped");
+                assert!(polls > 1, "the caller was never dropped");
                 break;
             }
         }
     }
 
     #[tokio::test]
-    async fn waiting_task_takes_over_a_dropped_connection_attempt() {
+    async fn waiting_task_gets_the_connection_of_a_dropped_caller() {
         let manager = new_pulsar().await.manager;
         let broker = new_broker_address();
 
-        let mut attempt = Box::pin(manager.get_connection(&broker));
-        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        let mut caller = Box::pin(manager.get_connection(&broker));
+        assert!(futures::poll!(caller.as_mut()).is_pending());
         let waiting = get_connection(&manager, &broker);
         pin_mut!(waiting);
         assert!(futures::poll!(waiting.as_mut()).is_pending());
 
-        drop(attempt);
+        drop(caller);
         assert!(waiting.await.is_valid());
+    }
+
+    /// For example, a consumer of several topics looks for new topics only while the application
+    /// waits for its next message.
+    #[tokio::test]
+    async fn a_caller_that_is_not_polled_does_not_block_the_others() {
+        let manager = new_pulsar().await.manager;
+        let broker = new_broker_address();
+
+        let mut caller = Box::pin(manager.get_connection(&broker));
+        assert!(futures::poll!(caller.as_mut()).is_pending());
+        let conn = get_connection(&manager, &broker).await;
+        assert_eq!(caller.await.unwrap().id(), conn.id());
+    }
+
+    /// An address that refuses connections.
+    fn refusing_address() -> BrokerAddress {
+        // it was free a moment ago
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        BrokerAddress {
+            url: Url::parse(&format!("pulsar://127.0.0.1:{port}")).unwrap(),
+            ..new_broker_address()
+        }
+    }
+
+    /// A broker that does not answer its second connection.
+    async fn partly_silent_broker() -> (FakeBroker, Arc<ConnectionManager<TokioExecutor>>) {
+        let broker = FakeBroker::start(move |connection, _| match connection {
+            1 => Answer::Bytes(vec![]),
+            _ => Answer::Usual,
+        })
+        .await;
+        let client = crate::Pulsar::builder(&broker.url, TokioExecutor);
+        let options = ConnectionRetryOptions {
+            connection_timeout: Duration::from_millis(200),
+            ..Default::default()
+        };
+        let client = client.with_connection_retry_options(options).build().await;
+        (broker, client.unwrap().manager)
+    }
+
+    async fn wait_for_connections(broker: &FakeBroker, expected: usize) {
+        let connected = async {
+            while broker.commands(|c| c.connect.clone()).len() < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let connected = tokio::time::timeout(Duration::from_secs(10), connected).await;
+        connected.expect("the client does not connect");
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_ends_with_its_runtime_does_not_block_the_next_one() {
+        let (broker, manager) = partly_silent_broker().await;
+        let address = BrokerAddress {
+            broker_url: "another".to_owned(),
+            ..manager.get_base_address()
+        };
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let caller = (manager.clone(), address.clone());
+        runtime.spawn(async move { caller.0.get_connection(&caller.1).await.map(|_| ()) });
+        wait_for_connections(&broker, 2).await;
+        runtime.shutdown_background();
+
+        assert!(get_connection(&manager, &address).await.is_valid());
+    }
+
+    /// Or the next caller would wait for the pause of the old attempt.
+    #[tokio::test]
+    async fn an_attempt_ends_when_nobody_waits_for_it() {
+        let mut manager = (*new_pulsar().await.manager).clone();
+        // the pause after the first failure is longer than the test
+        manager.connection_retry_options.min_backoff = Duration::from_secs(600);
+        manager.connection_retry_options.max_backoff = Duration::from_secs(600);
+        let broker = refusing_address();
+
+        let caller = manager.get_connection(&broker);
+        let caller = tokio::time::timeout(Duration::from_millis(500), caller).await;
+        assert!(caller.is_err());
+        let ended = async {
+            while lock(&manager.connections).contains_key(&broker) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        ended.expect("the attempt goes on");
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_an_attempt_is_an_error_for_its_caller() {
+        struct PanickingAuthentication;
+
+        #[async_trait::async_trait]
+        impl crate::authentication::Authentication for PanickingAuthentication {
+            fn auth_method_name(&self) -> String {
+                "panic".to_owned()
+            }
+
+            async fn initialize(&mut self) -> Result<(), crate::error::AuthenticationError> {
+                Ok(())
+            }
+
+            async fn auth_data(&mut self) -> Result<Vec<u8>, crate::error::AuthenticationError> {
+                panic!("expected by the test")
+            }
+        }
+
+        let broker = FakeBroker::start(|_, _| Answer::Usual).await;
+        let builder = crate::Pulsar::builder(&broker.url, TokioExecutor)
+            .with_auth_provider(Box::new(PanickingAuthentication));
+        let client = tokio::time::timeout(Duration::from_secs(10), builder.build()).await;
+        assert!(client.expect("still tries to connect").is_err());
+    }
+
+    /// Such a runtime drops new tasks at once.
+    #[tokio::test]
+    async fn a_caller_on_a_runtime_that_ended_gets_an_error() {
+        let manager = new_pulsar().await.manager;
+        let broker = new_broker_address();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle().clone();
+        runtime.shutdown_background();
+
+        // not `spawn_blocking`, or a caller without an end would also block the end of the test
+        let (tx, rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            let result = handle.block_on(manager.get_connection(&broker));
+            let _ = tx.send(result.map(|_| ()));
+        });
+        let result = tokio::time::timeout(Duration::from_secs(10), rx).await;
+        assert!(result.expect("still tries to connect").unwrap().is_err());
     }
 
     /// Calls `get_connection` from several tasks at once, and returns how many connections they got.
@@ -732,7 +863,6 @@ mod dropped_connection_tests {
     }
 
     #[tokio::test]
-    #[ignore = "each task opens its own connection after the old one died"]
     async fn tasks_share_the_connection_that_replaces_a_dead_one() {
         let manager = new_pulsar().await.manager;
         let broker = new_broker_address();
@@ -744,32 +874,23 @@ mod dropped_connection_tests {
         assert_eq!(connections_of_tasks(&manager, &broker, 20).await, 1);
     }
 
-    /// On several threads, so that the waiting tasks really look again at the same time.
+    /// On several threads, so that the tasks really look for a connection at the same time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    #[ignore = "several waiting tasks take over the attempt"]
-    async fn one_waiting_task_takes_over_a_dropped_connection_attempt() {
+    async fn tasks_share_the_connection_of_a_dropped_caller() {
         let manager = new_pulsar().await.manager;
 
         for round in 0..200 {
             let broker = new_broker_address();
-            let mut attempt = Box::pin(manager.get_connection(&broker));
-            assert!(futures::poll!(attempt.as_mut()).is_pending());
+            let mut caller = Box::pin(manager.get_connection(&broker));
+            // starts the attempt, which another thread can already finish during this call
+            let _ = futures::poll!(caller.as_mut());
             let tasks: Vec<_> = (0..16)
                 .map(|_| {
                     let (manager, broker) = (manager.clone(), broker.clone());
                     tokio::spawn(async move { get_connection(&manager, &broker).await.id() })
                 })
                 .collect();
-            // every task waits for the attempt
-            loop {
-                match lock(&manager.connections).get(&broker) {
-                    Some(ConnectionStatus::Connecting(waiting)) if waiting.len() == 16 => break,
-                    _ => {}
-                }
-                tokio::time::sleep(Duration::from_micros(50)).await;
-            }
-
-            drop(attempt);
+            drop(caller);
             let mut ids = std::collections::HashSet::new();
             for task in tasks {
                 ids.insert(task.await.unwrap());
@@ -781,19 +902,10 @@ mod dropped_connection_tests {
     }
 
     #[tokio::test]
-    #[ignore = "the waiting tasks get `Canceled` instead of the reason"]
     async fn waiting_task_gets_the_error_of_the_connection_attempt() {
         let mut manager = (*new_pulsar().await.manager).clone();
         manager.connection_retry_options.max_retries = 0;
-        // a port that refuses connections: it was free a moment ago
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port();
-        let broker = BrokerAddress {
-            url: Url::parse(&format!("pulsar://127.0.0.1:{port}")).unwrap(),
-            ..new_broker_address()
-        };
+        let broker = refusing_address();
 
         let (first, waiting) = futures::join!(
             manager.get_connection(&broker),
