@@ -2,12 +2,10 @@
 //!
 //! Enabled by the `admin-api` feature flag. Requires a tokio runtime.
 
-use std::{collections::HashMap, fmt::Write as _, sync::Arc, time::Duration};
-
-use futures::lock::Mutex;
+use std::{collections::HashMap, fmt::Write as _, time::Duration};
 
 use crate::{
-    authentication::Authentication,
+    authentication::SharedAuthentication,
     connection_manager::TlsOptions,
     error::{AdminError, Error},
     message::proto::{self, Schema},
@@ -167,7 +165,7 @@ fn parse_schema_response(body: &str) -> Result<Schema, Error> {
 pub struct AdminClient {
     client: reqwest::Client,
     admin_url: String,
-    auth: Option<Arc<Mutex<Box<dyn Authentication>>>>,
+    auth: Option<SharedAuthentication>,
 }
 
 impl AdminClient {
@@ -179,7 +177,7 @@ impl AdminClient {
     pub(crate) fn new(
         admin_url: String,
         tls_options: &TlsOptions,
-        auth: Option<Arc<Mutex<Box<dyn Authentication>>>>,
+        auth: Option<SharedAuthentication>,
     ) -> Result<Self, Error> {
         let mut builder = reqwest::ClientBuilder::new()
             .timeout(Duration::from_secs(30))
@@ -218,12 +216,10 @@ impl AdminClient {
         let Some(auth) = &self.auth else {
             return Ok(req);
         };
-        let mut auth = auth.lock().await;
-        let method = auth.auth_method_name();
-        let data = auth.auth_data().await.map_err(Error::Authentication)?;
-        let data_str = String::from_utf8(data)
+        let auth = auth.auth_data().await.map_err(Error::Authentication)?;
+        let data_str = String::from_utf8(auth.data)
             .map_err(|e| Error::Custom(format!("auth data is not valid UTF-8: {e}")))?;
-        Ok(match method.as_str() {
+        Ok(match auth.name.as_str() {
             "token" => req.bearer_auth(data_str),
             "basic" => match data_str.split_once(':') {
                 Some((user, pass)) => req.basic_auth(user, Some(pass)),

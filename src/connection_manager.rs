@@ -9,13 +9,18 @@ use std::{
 use futures::{
     channel::oneshot,
     future::{poll_fn, select, Either},
-    lock::Mutex,
     pin_mut,
 };
 use rand::Rng;
 use url::Url;
 
-use crate::{connection::Connection, error::ConnectionError, executor::Executor, Certificate};
+use crate::{
+    authentication::{Authentication, SharedAuthentication},
+    connection::Connection,
+    error::ConnectionError,
+    executor::Executor,
+    Certificate,
+};
 
 /// holds connection information for a broker
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -38,7 +43,7 @@ pub struct ConnectionRetryOptions {
     pub max_backoff: Duration,
     /// maximum number of connection retries
     pub max_retries: u32,
-    /// time limit to establish a connection
+    /// time limit to establish a connection, and for a call to the authentication provider
     pub connection_timeout: Duration,
     /// keep-alive interval for each broker connection
     pub keep_alive: Duration,
@@ -190,7 +195,7 @@ fn lock<Exe: Executor>(
 #[derive(Clone)]
 pub struct ConnectionManager<Exe: Executor> {
     pub url: Url,
-    pub(crate) auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+    pub(crate) auth: Option<SharedAuthentication>,
     pub(crate) executor: Arc<Exe>,
     connections: Arc<Connections<Exe>>,
     pub(crate) connection_retry_options: ConnectionRetryOptions,
@@ -288,7 +293,7 @@ impl<Exe: Executor> ConnectionManager<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn new(
         url: String,
-        auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+        auth: Option<Box<dyn Authentication>>,
         connection_retry: Option<ConnectionRetryOptions>,
         operation_retry_options: OperationRetryOptions,
         tls: Option<TlsOptions>,
@@ -336,8 +341,10 @@ impl<Exe: Executor> ConnectionManager<Exe> {
             }
         };
 
-        if let Some(auth) = auth.clone() {
-            auth.lock().await.initialize().await?;
+        let limit = connection_retry_options.connection_timeout;
+        let auth = auth.map(|auth| SharedAuthentication::new(auth, limit, executor.clone()));
+        if let Some(auth) = &auth {
+            auth.initialize().await?;
         }
 
         let manager = ConnectionManager {

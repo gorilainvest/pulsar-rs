@@ -15,7 +15,6 @@ use futures::{
     self,
     channel::{mpsc, oneshot},
     future::{select, Either},
-    lock::Mutex,
     pin_mut,
     task::{Context, Poll},
     Future, FutureExt, Sink, SinkExt, Stream, StreamExt,
@@ -26,6 +25,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
+    authentication::SharedAuthentication,
     consumer::ConsumerOptions,
     error::{AuthenticationError, ConnectionError, SharedError},
     executor::{Executor, ExecutorKind},
@@ -1066,9 +1066,9 @@ pub struct Connection<Exe: Executor> {
 
 impl<Exe: Executor> Connection<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn new(
+    pub(crate) async fn new(
         url: Url,
-        auth_data: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+        auth: Option<SharedAuthentication>,
         proxy_to_broker_url: Option<String>,
         certificate_chain: &[Certificate],
         allow_insecure_connection: bool,
@@ -1126,7 +1126,7 @@ impl<Exe: Executor> Connection<Exe> {
                 address,
                 hostname,
                 tls,
-                auth_data.clone(),
+                auth.clone(),
                 proxy_to_broker_url.clone(),
                 certificate_chain,
                 allow_insecure_connection,
@@ -1175,30 +1175,13 @@ impl<Exe: Executor> Connection<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn prepare_auth_data(
-        auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
-    ) -> Result<Option<Authentication>, ConnectionError> {
-        match auth {
-            Some(m_auth) => {
-                let mut auth_guard = m_auth.lock().await;
-                let name = auth_guard.auth_method_name();
-                // wrap the future of auth_data() with Shared so that it implements Sync
-                let data_fut = auth_guard.auth_data().shared();
-                let data = data_fut.await?;
-                Ok(Some(Authentication { name, data }))
-            }
-            None => Ok(None),
-        }
-    }
-
-    #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     #[allow(unused_variables)] // allow_insecure_connection and tls_hostname_verification_enabled are native-tls only
     async fn prepare_stream(
         connection_id: Uuid,
         address: SocketAddr,
         hostname: String,
         tls: bool,
-        auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+        auth: Option<SharedAuthentication>,
         proxy_to_broker_url: Option<String>,
         certificate_chain: &[Certificate],
         allow_insecure_connection: bool,
@@ -1437,10 +1420,10 @@ impl<Exe: Executor> Connection<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    pub async fn connect<S>(
+    pub(crate) async fn connect<S>(
         connection_id: Uuid,
         mut stream: S,
-        auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+        auth: Option<SharedAuthentication>,
         proxy_to_broker_url: Option<String>,
         executor: Arc<Exe>,
         operation_timeout: Duration,
@@ -1451,7 +1434,10 @@ impl<Exe: Executor> Connection<Exe> {
         S: Sink<Message, Error = ConnectionError>,
         S: Send + std::marker::Unpin + 'static,
     {
-        let auth_data = Self::prepare_auth_data(auth.clone()).await?;
+        let auth_data = match &auth {
+            Some(auth) => Some(auth.auth_data().await?),
+            None => None,
+        };
         stream
             .send({
                 let msg = messages::connect(auth_data, proxy_to_broker_url);
@@ -1553,20 +1539,27 @@ impl<Exe: Executor> Connection<Exe> {
             return Err(ConnectionError::Shutdown);
         }
 
-        if auth.is_some() {
+        if let Some(auth) = auth {
             let auth_challenge_res = executor.spawn({
                 let err = error.clone();
                 let control_tx = control_tx.clone();
-                let auth = auth.clone();
+                let receiver_shutdown = receiver_shutdown.clone();
                 Box::pin(async move {
                     while auth_challenge_rx.next().await.is_some() {
-                        match Self::prepare_auth_data(auth.clone()).await {
-                            Ok(Some(auth_data)) => {
+                        match auth.auth_data().await {
+                            Ok(auth_data) => {
                                 let _ = control_tx.send(messages::auth_challenge(auth_data)).await;
                             }
-                            Ok(None) => (),
                             Err(e) => {
-                                err.set(e);
+                                // Without an answer the broker closes the connection at its
+                                // next check. Close it now, as the Java client does: a new one
+                                // asks the provider again, with the usual retries.
+                                error!(
+                                    "connection {connection_id}: no new credentials for the broker: {e}"
+                                );
+                                err.set(e.into());
+                                shutdown_receiver(&receiver_shutdown);
+                                control_tx.close();
                                 break;
                             }
                         }
@@ -1685,6 +1678,9 @@ pub(crate) mod messages {
         producer::{self, ProducerOptions},
     };
 
+    /// The version of the protocol that this client speaks.
+    const PROTOCOL_VERSION: i32 = 12;
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn connect(auth: Option<Authentication>, proxy_to_broker_url: Option<String>) -> Message {
         let (auth_method_name, auth_data) = match auth {
@@ -1700,7 +1696,11 @@ pub(crate) mod messages {
                     auth_data,
                     proxy_to_broker_url,
                     client_version: proto::client_version(),
-                    protocol_version: Some(12),
+                    protocol_version: Some(PROTOCOL_VERSION),
+                    feature_flags: Some(proto::FeatureFlags {
+                        supports_auth_refresh: Some(true),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2102,7 +2102,9 @@ pub(crate) mod messages {
                         auth_method_name: Some(auth.name),
                         auth_data: Some(auth.data),
                     }),
-                    ..Default::default()
+                    // some brokers close the connection without it
+                    client_version: Some(proto::client_version()),
+                    protocol_version: Some(PROTOCOL_VERSION),
                 }),
                 ..Default::default()
             },
@@ -2118,7 +2120,6 @@ mod tests {
     use async_trait::async_trait;
     use futures::{
         channel::{mpsc, oneshot},
-        lock::Mutex,
         stream::StreamExt,
         FutureExt, SinkExt,
     };
@@ -2133,7 +2134,7 @@ mod tests {
     ))]
     use crate::TokioExecutor;
     use crate::{
-        authentication::Authentication,
+        authentication::{Authentication, SharedAuthentication},
         error::{AuthenticationError, SharedError},
         message::{BaseCommand, Codec, Message},
         proto::{AuthData, CommandAuthChallenge, CommandAuthResponse, CommandConnected},
@@ -2389,10 +2390,13 @@ mod tests {
         }
     }
 
-    /// Gives another token to each connection, and for the first `hanging` calls none at all.
+    /// Gives another token to each login. `hanging` and `failing` are the numbers of the calls,
+    /// from 1, that get none.
+    #[derive(Default)]
     struct NewTokens {
         calls: usize,
-        hanging: usize,
+        hanging: Option<usize>,
+        failing: Option<usize>,
     }
 
     #[async_trait]
@@ -2405,8 +2409,11 @@ mod tests {
         }
         async fn auth_data(&mut self) -> Result<Vec<u8>, AuthenticationError> {
             self.calls += 1;
-            if self.calls <= self.hanging {
+            if self.hanging == Some(self.calls) {
                 futures::future::pending::<()>().await;
+            }
+            if self.failing == Some(self.calls) {
+                return Err(AuthenticationError::Custom("no token".to_string()));
             }
             Ok(format!("token {}", self.calls).into_bytes())
         }
@@ -2415,6 +2422,23 @@ mod tests {
     fn token_of(command: &BaseCommand) -> Option<String> {
         let connect = command.connect.as_ref()?;
         Some(String::from_utf8(connect.auth_data.clone()?).unwrap())
+    }
+
+    /// The token in the answer to a challenge.
+    fn refreshed_token_of(command: &BaseCommand) -> Option<String> {
+        let answer = command.auth_response.as_ref()?.response.as_ref()?;
+        Some(String::from_utf8(answer.auth_data.clone()?).unwrap())
+    }
+
+    fn challenge() -> Message {
+        Message {
+            command: BaseCommand {
+                r#type: crate::proto::base_command::Type::AuthChallenge as i32,
+                auth_challenge: Some(CommandAuthChallenge::default()),
+                ..Default::default()
+            },
+            payload: None,
+        }
     }
 
     /// A broker closes the connection when its token expires. A consumer and a producer go on with
@@ -2437,12 +2461,8 @@ mod tests {
             _ => Answer::Usual,
         })
         .await;
-        let tokens = NewTokens {
-            calls: 0,
-            hanging: 0,
-        };
         let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
-            .with_auth_provider(Box::new(tokens))
+            .with_auth_provider(Box::new(NewTokens::default()))
             .build()
             .await
             .unwrap();
@@ -2487,8 +2507,8 @@ mod tests {
         let broker = crate::test_utils::FakeBroker::start(|_, _| crate::test_utils::Answer::Usual);
         let broker = broker.await;
         let tokens = NewTokens {
-            calls: 0,
-            hanging: 1,
+            hanging: Some(1),
+            ..Default::default()
         };
         let build = crate::Pulsar::builder(&broker.url, TokioExecutor)
             .with_auth_provider(Box::new(tokens))
@@ -2589,23 +2609,135 @@ mod tests {
 
     /// Without this flag the broker does not ask for a new token when the old one expires, and
     /// closes the connection. As `testOAuth2TokenRefreshedWithoutReconnect` of the Java client.
-    /// With the flag, the answer to the broker needs a time limit too: it holds the lock that each
-    /// new connection needs for its login.
     #[test]
-    #[ignore = "the client does not announce it, so every expired token closes the connection"]
     fn the_client_announces_that_it_can_refresh_its_token() {
         let connect = super::messages::connect(None, None).command.connect;
         let flags = connect.unwrap().feature_flags.unwrap_or_default();
         assert_eq!(flags.supports_auth_refresh, Some(true));
     }
 
+    /// The broker asks twice without a pause, and again after the second answer.
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn connection_auth_challenge_test() {
+    async fn each_challenge_gets_a_new_token_on_the_same_connection() {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| {
+            if command.flow.is_some() {
+                return Answer::Bytes([encode(challenge()), encode(challenge())].concat());
+            }
+            match refreshed_token_of(command).as_deref() {
+                Some("token 3") => Answer::Bytes(encode(challenge())),
+                Some(_) => Answer::Bytes(vec![]),
+                None => Answer::Usual,
+            }
+        })
+        .await;
+        let client = crate::Pulsar::builder(&broker.url, TokioExecutor)
+            .with_auth_provider(Box::new(NewTokens::default()))
+            .build()
+            .await
+            .unwrap();
+        let _consumer: crate::Consumer<Vec<u8>, _> = client
+            .consumer()
+            .with_topic("topic")
+            .with_subscription("sub")
+            .build()
+            .await
+            .unwrap();
+        let mut producer = client.producer().with_topic("topic").build().await.unwrap();
+
+        let answers = async {
+            while broker.commands(refreshed_token_of).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let receipt = producer.send_non_blocking("message").await.unwrap();
+            receipt.await.unwrap();
+        };
+        let answers = tokio::time::timeout(Duration::from_secs(10), answers).await;
+        answers.expect("a challenge got no answer");
+        assert_eq!(
+            broker.commands(refreshed_token_of),
+            ["token 2", "token 3", "token 4"].map(|token| (0, token.to_string()))
+        );
+        assert_eq!(broker.commands(token_of), [(0, "token 1".to_string())]);
+        let answers = broker.commands(|c| c.auth_response.clone());
+        assert!(answers.iter().all(|(_, a)| a.client_version.is_some()));
+    }
+
+    /// Without an answer to the challenge the broker keeps the connection until its next check. The
+    /// client does not wait for that, and the new connection gets a new token.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_outlives_a_challenge_without_a_new_token() {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        for (hanging, failing) in [(Some(2), None), (None, Some(2))] {
+            let broker = FakeBroker::start(|connection, command| match &command.flow {
+                Some(_) if connection == 0 => Answer::Bytes(encode(challenge())),
+                _ => Answer::Usual,
+            })
+            .await;
+            let tokens = NewTokens {
+                hanging,
+                failing,
+                ..Default::default()
+            };
+            let client = crate::Pulsar::builder(&broker.url, TokioExecutor)
+                .with_auth_provider(Box::new(tokens))
+                .with_connection_retry_options(crate::ConnectionRetryOptions {
+                    connection_timeout: Duration::from_secs(2),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let _consumer: crate::Consumer<Vec<u8>, _> = client
+                .consumer()
+                .with_topic("topic")
+                .with_subscription("sub")
+                .build()
+                .await
+                .unwrap();
+
+            let subscribed_again = async {
+                while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), subscribed_again)
+                .await
+                .expect("the consumer still waits on the old connection");
+            let subscribed = broker.commands(|c| c.subscribe.as_ref().map(|_| ()));
+            assert_eq!(subscribed, [(0, ()), (1, ())]);
+            assert_eq!(
+                broker.commands(token_of),
+                [(0, "token 1".to_string()), (1, "token 3".to_string())]
+            );
+        }
+    }
+
+    /// A connection on which the broker asks for new credentials right after the login, and the end
+    /// of the broker.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn challenged_connection(
+        auth: impl Authentication,
+    ) -> (
+        super::ConnectionSender<TokioExecutor>,
+        tokio_util::codec::Framed<tokio::net::TcpStream, Codec>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         let stream = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
@@ -2619,8 +2751,6 @@ mod tests {
             .map(|(stream, _)| tokio_util::codec::Framed::new(stream, Codec))
             .unwrap();
 
-        let auth_count = Arc::new(RwLock::new(0));
-
         server_stream
             .send(Message {
                 command: BaseCommand {
@@ -2633,38 +2763,44 @@ mod tests {
             })
             .await
             .unwrap();
+        server_stream.send(challenge()).await.unwrap();
 
-        server_stream
-            .send(Message {
-                command: BaseCommand {
-                    r#type: 36,
-                    auth_challenge: Some(CommandAuthChallenge {
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                payload: None,
-            })
-            .await
-            .unwrap();
-
+        let limit = Duration::from_millis(500);
         let connection = Connection::connect(
             Uuid::new_v4(),
             stream,
-            Some(Arc::new(Mutex::new(Box::new(TestAuthentication {
-                count: auth_count.clone(),
-            })))),
+            Some(SharedAuthentication::new(
+                Box::new(auth),
+                limit,
+                TokioExecutor,
+            )),
             None,
             TokioExecutor.into(),
             Duration::from_secs(10),
             100,
         )
-        .await;
+        .await
+        .unwrap();
 
-        let _ = server_stream.next().await;
+        let login = server_stream.next().await.unwrap().unwrap();
+        assert!(login.command.connect.is_some());
+        (connection, server_stream)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn connection_auth_challenge_test() {
+        let auth_count = Arc::new(RwLock::new(0));
+        let auth = TestAuthentication {
+            count: auth_count.clone(),
+        };
+        let (_connection, mut server_stream) = challenged_connection(auth).await;
         let auth_challenge = server_stream.next().await.unwrap();
 
-        assert!(connection.is_ok());
         assert_eq!(*auth_count.read().await, 2);
         match auth_challenge {
             Ok(Message {
@@ -2691,6 +2827,27 @@ mod tests {
             }
             _ => panic!("Unexpected message"),
         };
+    }
+
+    /// Nothing uses the connection, so nothing but the failed challenge closes it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_challenge_without_a_new_token_closes_the_connection() {
+        for (hanging, failing) in [(Some(2), None), (None, Some(2))] {
+            let tokens = NewTokens {
+                hanging,
+                failing,
+                ..Default::default()
+            };
+            let (_connection, mut server_stream) = challenged_connection(tokens).await;
+            let end = tokio::time::timeout(Duration::from_secs(10), server_stream.next()).await;
+            let answer = end.expect("the connection is still open");
+            assert!(answer.is_none(), "{answer:?}");
+        }
     }
 
     /// The client trusts a certificate for `localhost`. As

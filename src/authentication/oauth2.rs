@@ -3,6 +3,7 @@
 use std::{
     fmt::{Display, Formatter},
     fs,
+    sync::{Arc, OnceLock},
     time::Instant,
 };
 
@@ -10,10 +11,12 @@ use async_trait::async_trait;
 use data_url::DataUrl;
 use nom::lib::std::ops::Add;
 use oauth2::{
-    basic::{BasicClient, BasicTokenResponse},
-    reqwest,
+    basic::{BasicClient, BasicErrorResponseType, BasicTokenResponse},
+    reqwest::{self, StatusCode},
+    AsyncHttpClient,
     AuthType::RequestBody,
-    AuthUrl, ClientId, ClientSecret, RequestTokenError, Scope, TokenResponse, TokenUrl,
+    AuthUrl, ClientId, ClientSecret, HttpRequest, RequestTokenError, Scope, TokenResponse,
+    TokenUrl,
 };
 use serde::Deserialize;
 use url::Url;
@@ -89,17 +92,20 @@ impl Display for OAuth2Params {
 
 pub struct CachedToken {
     token_secret: Vec<u8>,
-    expiring_at: Option<Instant>,
-    expired_at: Option<Instant>,
+    expiring_at: Instant,
+    expired_at: Instant,
 }
 
 impl From<BasicTokenResponse> for CachedToken {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn from(resp: BasicTokenResponse) -> Self {
         let now = Instant::now();
+        // Without it, the token can expire at any time, and the broker refuses an expired one for
+        // good. So each login gets a new token, as in the Java client.
+        let valid_for = resp.expires_in().unwrap_or_default();
         CachedToken {
-            expiring_at: resp.expires_in().map(|d| now.add(d.mul_f32(0.9))),
-            expired_at: resp.expires_in().map(|d| now.add(d)),
+            expiring_at: now.add(valid_for.mul_f32(0.9)),
+            expired_at: now.add(valid_for),
             token_secret: resp.access_token().secret().clone().into_bytes(),
         }
     }
@@ -108,18 +114,12 @@ impl From<BasicTokenResponse> for CachedToken {
 impl CachedToken {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn is_expiring(&self) -> bool {
-        match &self.expiring_at {
-            Some(expiring_at) => Instant::now().ge(expiring_at),
-            None => false,
-        }
+        Instant::now() >= self.expiring_at
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn is_expired(&self) -> bool {
-        match &self.expired_at {
-            Some(expired_at) => Instant::now().ge(expired_at),
-            None => false,
-        }
+        Instant::now() >= self.expired_at
     }
 }
 
@@ -323,12 +323,36 @@ impl OAuth2Authentication {
         }
 
         let client = reqwest::Client::new();
-        let token = request.request_async(&client).await.map_err(|e| {
+        // kept here, because the errors of `request_async` do not have it
+        let status = Arc::new(OnceLock::new());
+        let send = |request: HttpRequest| {
+            let (client, status) = (client.clone(), status.clone());
+            async move {
+                let response = client.call(request).await;
+                if let Ok(response) = &response {
+                    let _ = status.set(response.status());
+                }
+                response
+            }
+        };
+        let token = request.request_async(&send).await.map_err(|e| {
+            let status = status.get();
+            let is_refusal = match (&e, status) {
+                (RequestTokenError::ServerResponse(answer), Some(status)) => {
+                    is_refusal(*status, answer.error())
+                }
+                _ => false,
+            };
+            let reason = match e {
+                // the rest is the whole answer, which can have the token
+                RequestTokenError::Parse(e, _) => format!("unexpected answer: {e}"),
+                e => format!("{e:?}"),
+            };
             let error_message = format!(
-                "token endpoint request failed for issuer [{}] (audience={:?}, scope={:?}): {e:?}",
+                "token endpoint request failed for issuer [{}] (audience={:?}, scope={:?}, status={status:?}): {reason}",
                 self.params.issuer_url, self.params.audience, self.params.scope
             );
-            if let RequestTokenError::ServerResponse(_) = e {
+            if is_refusal {
                 AuthenticationError::Custom(error_message)
             } else {
                 AuthenticationError::Retriable(error_message)
@@ -337,6 +361,19 @@ impl OAuth2Authentication {
         debug!("Got a new oauth2 token for [{}]", self.params);
         Ok(token)
     }
+}
+
+/// Whether the login server refuses the request itself, for example the client or its secret, so
+/// that the same request fails again. Everything else can be temporary, also a 401 without a code of
+/// OAuth2: it can come from a gateway in front of the server, which can use `error` for the text of
+/// the status.
+fn is_refusal(status: StatusCode, error: &BasicErrorResponseType) -> bool {
+    let refused = match error {
+        // not in the standard for this request, but the answer of Auth0 to a wrong secret
+        BasicErrorResponseType::Extension(code) => code == "access_denied",
+        _ => true,
+    };
+    refused && status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS
 }
 
 #[cfg(test)]
@@ -430,61 +467,81 @@ mod tests {
         assert_eq!(result, Ok(None));
     }
 
+    /// An OAuth2 server, which also collects the target and the form of each request. `token` gets
+    /// the number of the request for a token, from 0, and returns the status and the body of the
+    /// answer.
+    async fn serve_logins(
+        listener: TcpListener,
+        requests: &mut Vec<(String, String)>,
+        token: impl Fn(usize) -> (&'static str, &'static str),
+    ) {
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let discovery =
+            format!(r#"{{"issuer":"{server}","token_endpoint":"{server}/oauth/token"}}"#);
+        let mut tokens = 0;
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap().into());
+            }
+            let length = request
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .map_or(0, |l| l.parse().unwrap());
+            let mut form = vec![0; length];
+            socket.read_exact(&mut form).await.unwrap();
+
+            let target = request.split(" HTTP").next().unwrap().to_string();
+            let (status, body) = if target.starts_with("GET") {
+                ("200 OK", discovery.as_str())
+            } else {
+                tokens += 1;
+                token(tokens - 1)
+            };
+            requests.push((target, String::from_utf8(form).unwrap()));
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    }
+
+    /// Expires at once, so that each connection needs a new token.
+    const TOKEN: (&str, &str) = (
+        "200 OK",
+        r#"{"access_token":"the-token","token_type":"bearer","expires_in":0}"#,
+    );
+
+    fn login_at(listener: &TcpListener) -> OAuth2Params {
+        OAuth2Params {
+            issuer_url: format!("http://{}", listener.local_addr().unwrap()),
+            credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
+            audience: Some("pulsar".to_string()),
+            scope: None,
+        }
+    }
+
     #[tokio::test]
     async fn logs_in_at_the_discovered_token_endpoint() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = format!("http://{}", listener.local_addr().unwrap());
-        let mut auth = OAuth2Authentication {
-            params: OAuth2Params {
-                issuer_url: server.clone(),
-                credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
-                audience: Some("pulsar".to_string()),
-                scope: None,
-            },
-            private_params: None,
-            token_url: None,
-            token: None,
-        };
+        let mut auth = OAuth2Authentication::client_credentials(login_at(&listener));
 
         let mut requests = Vec::new();
-        let identity_provider = async {
-            loop {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = String::new();
-                while !request.ends_with("\r\n\r\n") {
-                    request.push(socket.read_u8().await.unwrap().into());
-                }
-                let length = request
-                    .lines()
-                    .find_map(|l| l.strip_prefix("content-length: "))
-                    .map_or(0, |l| l.parse().unwrap());
-                let mut form = vec![0; length];
-                socket.read_exact(&mut form).await.unwrap();
-
-                let target = request.split(" HTTP").next().unwrap().to_string();
-                let body = if target.starts_with("GET") {
-                    format!(r#"{{"issuer":"{server}","token_endpoint":"{server}/oauth/token"}}"#)
-                } else {
-                    // expires at once, so that each connection needs a new token
-                    r#"{"access_token":"the-token","token_type":"bearer","expires_in":0}"#.into()
-                };
-                requests.push((target, String::from_utf8(form).unwrap()));
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                socket.write_all(response.as_bytes()).await.unwrap();
-            }
-        };
-        let two_logins = async {
+        let logins = async {
             auth.initialize().await.unwrap();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 assert_eq!(auth.auth_data().await.unwrap(), b"the-token");
             }
         };
         tokio::select! {
-            () = identity_provider => {}
-            () = two_logins => {}
+            () = serve_logins(listener, &mut requests, |number| match number {
+                0 => TOKEN,
+                // it does not say how long the token is valid
+                _ => ("200 OK", r#"{"access_token":"the-token","token_type":"bearer"}"#),
+            }) => {}
+            () = logins => {}
         }
 
         let targets: Vec<_> = requests.iter().map(|(target, _)| target.as_str()).collect();
@@ -492,6 +549,7 @@ mod tests {
             targets,
             [
                 "GET /.well-known/openid-configuration",
+                "POST /oauth/token",
                 "POST /oauth/token",
                 "POST /oauth/token"
             ],
@@ -527,7 +585,6 @@ mod tests {
     /// The server accepts the connection and stays silent, so that nothing but a time limit ends
     /// the wait.
     #[tokio::test]
-    #[ignore = "nothing limits the time to find the token endpoint"]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
@@ -535,14 +592,10 @@ mod tests {
     ))]
     async fn a_login_server_that_never_answers_does_not_block_the_creation_of_a_client() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let params = OAuth2Params {
-            issuer_url: format!("http://{}", listener.local_addr().unwrap()),
-            credentials_url: "data:application/json;base64,eyJjbGllbnRfaWQiOiJpZCIsImNsaWVudF9zZWNyZXQiOiJzZWNyZXQifQ==".to_string(),
-            audience: None,
-            scope: None,
-        };
         let build = crate::Pulsar::builder("pulsar://127.0.0.1:6650", crate::TokioExecutor)
-            .with_auth_provider(OAuth2Authentication::client_credentials(params))
+            .with_auth_provider(OAuth2Authentication::client_credentials(login_at(
+                &listener,
+            )))
             .with_connection_retry_options(crate::ConnectionRetryOptions {
                 connection_timeout: std::time::Duration::from_millis(500),
                 max_retries: 0,
@@ -555,6 +608,119 @@ mod tests {
             .build();
         let built = tokio::time::timeout(std::time::Duration::from_secs(5), build).await;
         assert!(built.expect("still waiting for the login server").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_is_final_and_a_problem_of_the_login_server_is_not() {
+        let refusal = r#"{"error":"invalid_client"}"#;
+        let problem = r#"{"error":"temporarily_unavailable"}"#;
+        let gateway = r#"{"status":404,"error":"Not Found","path":"/oauth/token"}"#;
+        let wrong_secret = r#"{"error":"access_denied"}"#;
+        let no_token_type = r#"{"access_token":"the-token"}"#;
+        for (status, body, retriable) in [
+            ("503 Service Unavailable", problem, true),
+            ("503 Service Unavailable", "<html>", true),
+            ("503 Service Unavailable", "", true),
+            ("500 Internal Server Error", problem, true),
+            ("429 Too Many Requests", problem, true),
+            ("404 Not Found", "<html>", true),
+            ("404 Not Found", gateway, true),
+            ("400 Bad Request", problem, true),
+            ("403 Forbidden", "", true),
+            ("200 OK", "<html>", true),
+            ("200 OK", no_token_type, true),
+            ("400 Bad Request", refusal, false),
+            ("401 Unauthorized", refusal, false),
+            ("401 Unauthorized", wrong_secret, false),
+            ("401 Unauthorized", "<html>", true),
+            ("403 Forbidden", refusal, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut auth = OAuth2Authentication::client_credentials(login_at(&listener));
+            let login = async {
+                auth.initialize().await.unwrap();
+                auth.auth_data().await.unwrap_err()
+            };
+            let mut requests = Vec::new();
+            let error = tokio::select! {
+                () = serve_logins(listener, &mut requests, |_| (status, body)) => unreachable!(),
+                error = login => error,
+            };
+            let error = ConnectionError::from(error);
+            assert_eq!(
+                error.establish_retryable(),
+                retriable,
+                "{status} {body}: {error}"
+            );
+            // the error goes to the log, also as the bytes of the answer
+            let the_token = format!("{:?}", b"the-token");
+            let secrets = ["the-token", the_token.trim_matches(['[', ']'])];
+            assert!(
+                !secrets.iter().any(|s| error.to_string().contains(s)),
+                "{error}"
+            );
+        }
+    }
+
+    /// The broker closes the connection of a consumer, which then needs a new token. Returns the
+    /// consumer and the broker.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn consumer_that_needs_a_new_token(
+        token: impl Fn(usize) -> (&'static str, &'static str) + Send + Sync + 'static,
+    ) -> (
+        crate::Consumer<Vec<u8>, crate::TokioExecutor>,
+        crate::test_utils::FakeBroker,
+    ) {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let login = OAuth2Authentication::client_credentials(login_at(&listener));
+        tokio::spawn(async move { serve_logins(listener, &mut Vec::new(), token).await });
+        let broker = FakeBroker::start(|connection, command| match command.flow {
+            Some(_) if connection == 0 => Answer::CloseConnection,
+            _ => Answer::Usual,
+        })
+        .await;
+        let client = crate::Pulsar::builder(&broker.url, crate::TokioExecutor)
+            .with_auth_provider(login)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: std::time::Duration::from_millis(100),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let consumer = client.consumer().with_topic("topic");
+        let consumer = consumer.with_subscription("sub").build().await.unwrap();
+        (consumer, broker)
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_outlives_a_short_problem_of_the_login_server() {
+        let (_consumer, broker) = consumer_that_needs_a_new_token(|number| match number {
+            1 => ("503 Service Unavailable", r#"{"error":"server_error"}"#),
+            2 => ("503 Service Unavailable", "<html>"),
+            3 => ("401 Unauthorized", r#"{"error":"invalid_client"}"#),
+            _ => TOKEN,
+        })
+        .await;
+        let subscribed_again = async {
+            while broker.commands(|c| c.subscribe.clone()).len() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), subscribed_again)
+            .await
+            .expect("the consumer did not come back");
     }
 
     #[tokio::test]

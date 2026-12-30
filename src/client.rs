@@ -3,7 +3,6 @@ use std::{string::FromUtf8Error, sync::Arc};
 use futures::{
     channel::{mpsc, oneshot},
     future::{select, Either},
-    lock::Mutex,
     pin_mut, StreamExt,
 };
 
@@ -175,7 +174,7 @@ impl<Exe: Executor> Pulsar<Exe> {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub(crate) async fn new<S: Into<String>>(
         url: S,
-        auth: Option<Arc<Mutex<Box<dyn crate::authentication::Authentication>>>>,
+        auth: Option<Box<dyn crate::authentication::Authentication>>,
         connection_retry_parameters: Option<ConnectionRetryOptions>,
         operation_retry_parameters: Option<OperationRetryOptions>,
         tls_options: Option<TlsOptions>,
@@ -610,7 +609,7 @@ impl<Exe: Executor> PulsarBuilder<Exe> {
 
         let pulsar = Pulsar::new(
             url,
-            auth_provider.map(|p| Arc::new(Mutex::new(p))),
+            auth_provider,
             connection_retry_options,
             operation_retry_options,
             tls_options,
