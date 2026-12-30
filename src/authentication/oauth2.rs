@@ -635,6 +635,9 @@ mod tests {
             ("503 Service Unavailable", "", true),
             ("500 Internal Server Error", problem, true),
             ("429 Too Many Requests", problem, true),
+            // the status alone says that it can pass, also with a code that is final for a 4xx
+            ("429 Too Many Requests", refusal, true),
+            ("503 Service Unavailable", refusal, true),
             ("404 Not Found", "<html>", true),
             ("404 Not Found", gateway, true),
             ("400 Bad Request", problem, true),
