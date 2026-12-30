@@ -649,7 +649,7 @@ impl<Exe: Executor> TopicProducer<Exe> {
                 connection,
                 ready: true,
                 schema_version,
-                login_refused: false,
+                refused: false,
             }),
         });
 
@@ -921,8 +921,8 @@ struct ProducerState<Exe: Executor> {
     /// Schema version returned by the broker in `CommandProducerSuccess`, used for the messages
     /// that do not set one
     schema_version: Option<Vec<u8>>,
-    /// whether the last re-creation ended with a refused login
-    login_refused: bool,
+    /// see [`is_refusal`], for the last re-creation
+    refused: bool,
 }
 
 #[derive(Default)]
@@ -1094,7 +1094,7 @@ impl<Exe: Executor> ProducerConnection<Exe> {
     ) -> Result<(), Error> {
         loop {
             let recreated = self.recreate(state).await;
-            state.login_refused = matches!(&recreated, Err(e) if is_refused_login(e));
+            state.refused = matches!(&recreated, Err(e) if is_refusal(e));
             match recreated {
                 Ok(()) => break,
                 Err(e) if is_permanent(&e) => {
@@ -1176,9 +1176,9 @@ impl<Exe: Executor> ProducerConnection<Exe> {
         // down) or cannot be reached.
         // shortcut: fixed delay, use an exponential backoff if that is not enough
         let mut pause = Duration::from_millis(100);
-        if state.login_refused {
+        if state.refused {
             // the producer tries until its messages time out, and many refused logins can lock the
-            // account
+            // account or keep a full broker busy
             pause = pause.max(self.client.operation_retry_options.retry_delay);
         }
         self.client.executor.delay(pause).await;
@@ -1378,23 +1378,29 @@ fn expired() -> Error {
     .into()
 }
 
-/// Also if the broker accepts the login, but refuses the lookup.
-fn is_refused_login(error: &Error) -> bool {
+/// Whether the login server or the broker refuses the login, the lookup or the producer. This is often
+/// a short problem, for example too many connections, but can also last until somebody changes the
+/// permissions or the topic.
+fn is_refusal(error: &Error) -> bool {
     use proto::ServerError as E;
     match error {
         Error::Connection(e)
         | Error::Producer(ProducerError::Connection(e))
-        | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => e.is_refused_login(),
-        Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => {
-            matches!(kind, Some(E::AuthenticationError | E::AuthorizationError))
+        | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => {
+            e.is_refused_login()
+                || matches!(e, ConnectionError::PulsarError(Some(E::NotAllowedError), _))
         }
+        Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => matches!(
+            kind,
+            Some(E::AuthenticationError | E::AuthorizationError | E::NotAllowedError)
+        ),
         _ => false,
     }
 }
 
 /// Errors after which another attempt most likely fails too, so the pending messages fail at once
-/// with the reason. A refused login is not one of them: the login worked before, and the login server
-/// or the broker can refuse it for a short time.
+/// with the reason. A refusal is not one of them, see [`is_refusal`]: the producer worked before, so
+/// it can work again.
 fn is_permanent(error: &Error) -> bool {
     use proto::ServerError as E;
     let kind = match error {
@@ -1411,7 +1417,6 @@ fn is_permanent(error: &Error) -> bool {
                 | E::TopicTerminatedError
                 | E::ProducerFenced
                 | E::IncompatibleSchema
-                | E::NotAllowedError
                 | E::InvalidTopicName
         )
     )
@@ -3194,7 +3199,8 @@ pub(crate) mod tests {
         )
     }
 
-    /// Many attempts with a wrong password can lock the account.
+    /// Many attempts with a wrong password can lock the account, and a broker that has too many
+    /// connections must not get many more.
     #[tokio::test]
     async fn a_producer_does_not_log_in_again_and_again_after_a_refusal() {
         use crate::{
@@ -3208,7 +3214,7 @@ pub(crate) mod tests {
             Lookup,
             Producer,
         }
-        let attempts = |refused| async move {
+        let attempts = |(refused, error)| async move {
             let broker = FakeBroker::start(move |connection, command| {
                 if connection == 0 {
                     return match command.send {
@@ -3217,20 +3223,17 @@ pub(crate) mod tests {
                     };
                 }
                 match (refused, &command.lookup_topic, &command.producer) {
-                    (Refused::Login, ..) => {
-                        Answer::Bytes(refusal(0, ServerError::AuthenticationError))
-                    }
+                    (Refused::Login, ..) => Answer::Bytes(refusal(0, error)),
                     (Refused::Lookup, Some(lookup), _) => {
                         let mut answer =
                             lookup_answer(lookup.request_id, LookupType::Failed, "", false);
                         let response = answer.command.lookup_topic_response.as_mut().unwrap();
-                        response.error = Some(ServerError::AuthorizationError as i32);
+                        response.error = Some(error as i32);
                         Answer::Bytes(encode(answer))
                     }
-                    (Refused::Producer, _, Some(producer)) => Answer::Bytes(refusal(
-                        producer.request_id,
-                        ServerError::AuthorizationError,
-                    )),
+                    (Refused::Producer, _, Some(producer)) => {
+                        Answer::Bytes(refusal(producer.request_id, error))
+                    }
                     _ => Answer::Usual,
                 }
             })
@@ -3247,8 +3250,8 @@ pub(crate) mod tests {
             let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
 
             let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
-            let error = sent.unwrap_err();
-            assert!(is_timeout(&error), "{refused:?}: {error:?}");
+            let sent = sent.unwrap_err();
+            assert!(is_timeout(&sent), "{refused:?} {error:?}: {sent:?}");
             // without those of the first connection
             let mut attempts = match refused {
                 Refused::Login => broker.commands(|c| c.connect.as_ref().map(|_| ())),
@@ -3260,14 +3263,19 @@ pub(crate) mod tests {
             let attempts = attempts.len();
             assert!(
                 (2..=4).contains(&attempts),
-                "{refused:?}: {attempts} in 3 s"
+                "{refused:?} {error:?}: {attempts} in 3 s"
             );
         };
-        futures::join!(
-            attempts(Refused::Login),
-            attempts(Refused::Lookup),
-            attempts(Refused::Producer),
-        );
+        let refusals = [
+            (Refused::Login, ServerError::AuthenticationError),
+            (Refused::Login, ServerError::NotAllowedError),
+            (Refused::Lookup, ServerError::AuthorizationError),
+            (Refused::Lookup, ServerError::NotAllowedError),
+            (Refused::Producer, ServerError::AuthorizationError),
+            (Refused::Producer, ServerError::NotAllowedError),
+        ];
+        // in boxes, because the stack of a test has no room for all of them
+        futures::future::join_all(refusals.map(|refusal| Box::pin(attempts(refusal)))).await;
     }
 
     /// The login worked before, so the login server or the broker can have a short problem.
@@ -3298,6 +3306,59 @@ pub(crate) mod tests {
         let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
         assert_eq!(sent.unwrap().sequence_id, 0);
         assert_eq!(broker.commands(|c| c.connect.clone()).len(), 4);
+    }
+
+    /// The broker cannot create the topic now, for example while the namespace has too many topics.
+    /// A send that starts after the connection ended waits too, but a new producer fails at once.
+    #[tokio::test]
+    async fn a_send_waits_for_a_producer_that_is_not_allowed_for_a_short_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{
+            proto::ServerError,
+            test_utils::{refusal, Answer, FakeBroker},
+        };
+
+        let creations = AtomicUsize::new(0);
+        let broker = FakeBroker::start(move |connection, command| match &command.producer {
+            Some(producer) => match creations.fetch_add(1, Ordering::Relaxed) {
+                0 | 3 => Answer::Usual,
+                _ => Answer::Bytes(refusal(producer.request_id, ServerError::NotAllowedError)),
+            },
+            None if connection == 0 && command.send.is_some() => Answer::UsualThenClose,
+            None => Answer::Usual,
+        })
+        .await;
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                retry_delay: Duration::from_millis(200),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+        for id in 0..2 {
+            let sent = soon(async { producer.send_non_blocking("x").await?.await }).await;
+            assert_eq!(sent.unwrap().sequence_id, id);
+            // the client notices the end of the connection
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(broker.commands(|c| c.producer.clone()).len(), 4);
+
+        let new = soon(pulsar.producer().with_topic("topic").build()).await;
+        let error = new.err().expect("the broker refuses it");
+        assert!(
+            matches!(
+                error,
+                Error::Connection(ConnectionError::PulsarError(
+                    Some(ServerError::NotAllowedError),
+                    _
+                ))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(broker.commands(|c| c.producer.clone()).len(), 5);
     }
 
     /// As the broker does when it unloads the topic.
