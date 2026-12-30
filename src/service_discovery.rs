@@ -9,9 +9,12 @@ use crate::{
     executor::Executor,
     message::proto::{
         command_lookup_topic_response, command_partitioned_topic_metadata_response,
-        CommandLookupTopicResponse,
+        CommandLookupTopicResponse, ServerError,
     },
 };
+
+/// The redirects that one lookup follows, as in the other clients.
+const MAX_REDIRECTS: u32 = 20;
 
 /// Look up broker addresses for topics and partitioned topics
 ///
@@ -52,6 +55,7 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
         let base_url = self.manager.url.clone();
         let mut is_authoritative = false;
         let mut broker_address = self.manager.get_base_address();
+        let mut redirects = 0;
 
         let mut current_retries = 0u32;
         let start = std::time::Instant::now();
@@ -100,6 +104,7 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
                             .delay(operation_retry_options.retry_delay)
                             .await;
                         if keep_retrying() {
+                            redirects = 0;
                             continue;
                         }
                     }
@@ -181,6 +186,16 @@ impl<Exe: Executor> ServiceDiscovery<Exe> {
             // if the response indicated a redirect, do another query
             // to the target broker
             if redirect {
+                redirects += 1;
+                if redirects > MAX_REDIRECTS {
+                    error!("lookup({topic}) got more than {MAX_REDIRECTS} redirects");
+                    // the brokers do not agree on the owner now, but a later lookup can succeed
+                    return Err(ConnectionError::PulsarError(
+                        Some(ServerError::ServiceNotReady),
+                        Some(format!("more than {MAX_REDIRECTS} redirects")),
+                    )
+                    .into());
+                }
                 conn = self.manager.get_connection(&broker_address).await?;
                 proxied_query = broker_address.proxy;
                 continue;
@@ -447,7 +462,6 @@ mod tests {
 
     /// As `testRedirectionLimit` of the C++ client and `maxLookupRedirectsTest3` of the Java one.
     #[tokio::test]
-    #[ignore = "the client follows redirects without a limit"]
     async fn lookup_fails_after_too_many_redirects() {
         let broker = FakeBroker::start(|_, command| match &command.lookup_topic {
             Some(lookup) => Answer::Bytes(encode(lookup_answer(
@@ -462,6 +476,9 @@ mod tests {
 
         let client = client(&broker.url).await;
         let lookup = tokio::time::timeout(Duration::from_secs(10), client.lookup_topic("topic"));
-        assert!(lookup.await.expect("still following redirects").is_err());
+        let error = lookup.await.expect("still following redirects");
+        // so that a consumer or a producer tries again
+        assert!(error.unwrap_err().is_temporary());
+        assert_eq!(broker.commands(|c| c.lookup_topic.clone()).len(), 21);
     }
 }

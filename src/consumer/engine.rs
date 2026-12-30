@@ -302,6 +302,9 @@ pub struct ConsumerEngine<Exe: Executor> {
     /// the broker closed the consumer, or its permits are not known: reconnect at the next loop
     /// iteration, where a failure stops the engine
     reconnect_requested: bool,
+    subscribed_at: Instant,
+    /// how many connections in a row ended soon after the subscription
+    early_ends: u32,
     dead_letter_policy: Option<DeadLetterPolicy>,
     /// created for the first dead letter
     dead_letter_producer: Option<Producer<Exe>>,
@@ -361,6 +364,8 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             negative_ack_due_event_pending: Arc::new(AtomicBool::new(false)),
             pending_acks: Vec::new(),
             reconnect_requested: false,
+            subscribed_at: Instant::now(),
+            early_ends: 0,
             dead_letter_policy,
             dead_letter_producer: None,
             dead_letter_pause: DeadLetterPause::default(),
@@ -1480,9 +1485,10 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
         // should have logged "rx terminated" by now
 
+        let mut pause = self.pause_after_early_end();
         let mut current_retries = 0;
         loop {
-            let error = match self.reconnect(&mut current_retries).await {
+            let error = match self.reconnect(pause, &mut current_retries).await {
                 Ok(()) => return Ok(()),
                 // the application dropped the consumer
                 Err(error @ Error::Consumer(ConsumerError::Closed)) => return Err(error),
@@ -1499,8 +1505,27 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 options.max_retries
             );
             self.pause_reconnection(options.retry_delay).await?;
+            pause = Duration::ZERO;
             current_retries += 1;
         }
+    }
+
+    /// The pause before a new subscription if the connection ended soon after the last one. It gets
+    /// longer each time, up to `retry_delay`. For example, the broker can send a message again and
+    /// again that ends the connection. A seek also ends a subscription, but not the connection.
+    fn pause_after_early_end(&mut self) -> Duration {
+        if self.connection.is_valid() {
+            return Duration::ZERO;
+        }
+        let longest = self.client.operation_retry_options.retry_delay;
+        if self.subscribed_at.elapsed() > longest {
+            self.early_ends = 0;
+            return Duration::ZERO;
+        }
+        let shortest = self.client.manager.connection_retry_options.min_backoff;
+        let pause = shortest.saturating_mul(2u32.saturating_pow(self.early_ends));
+        self.early_ends = self.early_ends.saturating_add(1);
+        pause.min(longest)
     }
 
     /// Waits before the next attempt to reconnect. Who asks for the connection gets an error.
@@ -1528,7 +1553,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
-    async fn reconnect(&mut self, current_retries: &mut u32) -> Result<(), Error> {
+    async fn reconnect(&mut self, pause: Duration, current_retries: &mut u32) -> Result<(), Error> {
         let sent_again = self.new_subscription_goes_on();
         let Self {
             client,
@@ -1541,6 +1566,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             ..
         } = self;
         let subscribe = async {
+            if !pause.is_zero() {
+                client.executor.delay(pause).await;
+            }
             let broker_address = client.lookup_topic(&*topic).await?;
             if sent_again {
                 // Only now, so that the application can go on with its messages while no broker has
@@ -1588,6 +1616,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             } {
                 self.handle_ack_opt(Some(request)).await;
             }
+            // the broker sends these messages again, and each one gets a new delay when the
+            // application receives it
+            self.unacked_messages.clear();
         }
         self.batch_acks.reconnected();
         // the kept messages use a part of the window, or each reconnection of a paused application
@@ -1598,6 +1629,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             send_initial_flow(&self.connection, &self.topic, self.id, permits as u32).await?;
         }
         self.remaining_messages = kept + permits;
+        self.subscribed_at = Instant::now();
 
         Ok(())
     }
