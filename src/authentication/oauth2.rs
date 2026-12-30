@@ -4,7 +4,7 @@ use std::{
     fmt::{Display, Formatter},
     fs,
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -90,6 +90,13 @@ impl Display for OAuth2Params {
     }
 }
 
+/// The client counts at most this time for the life of a token. Some servers send the largest number
+/// that they can, which is too large for an `Instant`.
+const LONGEST_USE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// The pause between two attempts to renew a token that is still valid.
+const RENEWAL_PAUSE: Duration = Duration::from_secs(30);
+
 pub struct CachedToken {
     token_secret: Vec<u8>,
     expiring_at: Instant,
@@ -102,7 +109,7 @@ impl From<BasicTokenResponse> for CachedToken {
         let now = Instant::now();
         // Without it, the token can expire at any time, and the broker refuses an expired one for
         // good. So each login gets a new token, as in the Java client.
-        let valid_for = resp.expires_in().unwrap_or_default();
+        let valid_for = resp.expires_in().unwrap_or_default().min(LONGEST_USE);
         CachedToken {
             expiring_at: now.add(valid_for.mul_f32(0.9)),
             expired_at: now.add(valid_for),
@@ -236,6 +243,11 @@ impl Authentication for OAuth2Authentication {
             need_token = true;
         }
         if need_token {
+            if let Some(token) = &mut self.token {
+                // If the login server is silent, this call ends at its time limit. The next ones
+                // then use the old token while it is valid, instead of waiting for the server too.
+                token.expiring_at = Instant::now() + RENEWAL_PAUSE;
+            }
             match self.fetch_token().await {
                 Ok(token) => {
                     self.token = Some(token.into());
@@ -721,6 +733,74 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), subscribed_again)
             .await
             .expect("the consumer did not come back");
+    }
+
+    /// It is time to renew the token, but the old one is valid for another hour. The first login can
+    /// end at its limit, but the next one must not wait for the silent login server too.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_silent_login_server_does_not_block_a_client_with_a_valid_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let params = login_at(&listener);
+        let now = std::time::Instant::now();
+        let auth = OAuth2Authentication {
+            private_params: Some(params.read_private_params().unwrap()),
+            token_url: Some(TokenUrl::new(format!("{}/oauth/token", params.issuer_url)).unwrap()),
+            token: Some(super::CachedToken {
+                token_secret: b"the-token".to_vec(),
+                expiring_at: now,
+                expired_at: now + std::time::Duration::from_secs(3600),
+            }),
+            params,
+        };
+        let auth = crate::authentication::SharedAuthentication::new(
+            Box::new(auth),
+            std::time::Duration::from_millis(500),
+            crate::TokioExecutor,
+        );
+        let _ = auth.auth_data().await;
+        let login = auth.auth_data().await;
+        let login = login.expect("the client does not use its valid token");
+        assert_eq!(login.data, b"the-token");
+    }
+
+    /// The token expires during the pause after a renewal that did not work.
+    #[tokio::test]
+    async fn a_token_that_expires_during_the_pause_is_not_used() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let params = login_at(&listener);
+        // nobody listens there any more
+        drop(listener);
+        let now = std::time::Instant::now();
+        let mut auth = OAuth2Authentication {
+            private_params: Some(params.read_private_params().unwrap()),
+            token_url: Some(TokenUrl::new(format!("{}/oauth/token", params.issuer_url)).unwrap()),
+            token: Some(super::CachedToken {
+                token_secret: b"the-token".to_vec(),
+                expiring_at: now,
+                expired_at: now + std::time::Duration::from_secs(3600),
+            }),
+            params,
+        };
+        assert_eq!(auth.auth_data().await.unwrap(), b"the-token");
+
+        auth.token.as_mut().unwrap().expired_at = now;
+        assert!(auth.auth_data().await.is_err());
+    }
+
+    /// Some servers send the largest number that they can for a token that does not expire.
+    #[test]
+    fn a_token_that_is_valid_for_a_very_long_time_does_not_panic() {
+        let answer = format!(
+            r#"{{"access_token":"the-token","token_type":"bearer","expires_in":{}}}"#,
+            i64::MAX
+        );
+        let answer: super::BasicTokenResponse = serde_json::from_str(&answer).unwrap();
+        assert!(!super::CachedToken::from(answer).is_expiring());
     }
 
     #[tokio::test]
