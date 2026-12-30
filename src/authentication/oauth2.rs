@@ -635,6 +635,9 @@ mod tests {
             ("503 Service Unavailable", "", true),
             ("500 Internal Server Error", problem, true),
             ("429 Too Many Requests", problem, true),
+            // the status alone says that it can pass, also with a code that is final for a 4xx
+            ("429 Too Many Requests", refusal, true),
+            ("503 Service Unavailable", refusal, true),
             ("404 Not Found", "<html>", true),
             ("404 Not Found", gateway, true),
             ("400 Bad Request", problem, true),
@@ -790,6 +793,45 @@ mod tests {
 
         auth.token.as_mut().unwrap().expired_at = now;
         assert!(auth.auth_data().await.is_err());
+    }
+
+    /// As `AuthenticationOAuth2` of Java 4.0, the client asks for a new token after 90 % of the time.
+    /// If it gets none, it goes on with the old one until that expires.
+    #[tokio::test]
+    async fn a_token_is_used_again_until_it_is_time_to_renew_it() {
+        const HOUR: (&str, &str) = (
+            "200 OK",
+            r#"{"access_token":"the-token","token_type":"bearer","expires_in":3600}"#,
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut auth = OAuth2Authentication {
+            params: login_at(&listener),
+            private_params: None,
+            token_url: None,
+            token: None,
+        };
+        let mut requests = Vec::new();
+        let logins = async {
+            auth.initialize().await.unwrap();
+            for _ in 0..3 {
+                assert_eq!(auth.auth_data().await.unwrap(), b"the-token");
+            }
+            // 55 minutes later
+            let token = auth.token.as_mut().unwrap();
+            token.expiring_at -= std::time::Duration::from_secs(55 * 60);
+            token.expired_at -= std::time::Duration::from_secs(55 * 60);
+            let old = auth.auth_data().await;
+            assert_eq!(old.expect("the old token is still valid"), b"the-token");
+        };
+        tokio::select! {
+            () = serve_logins(listener, &mut requests, |number| match number {
+                0 => HOUR,
+                _ => ("503 Service Unavailable", ""),
+            }) => {}
+            () = logins => {}
+        }
+        // the discovery, the first token, and the attempt to renew it
+        assert_eq!(requests.len(), 3, "{requests:?}");
     }
 
     /// Some servers send the largest number that they can for a token that does not expire.

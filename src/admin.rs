@@ -512,4 +512,38 @@ mod tests {
         let client = AdminClient::new("http://localhost:8080/".to_string(), &tls, None).unwrap();
         assert_eq!(client.admin_url, "http://localhost:8080");
     }
+
+    #[tokio::test]
+    async fn a_request_has_the_token_of_the_client() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let token = crate::Authentication {
+            name: "token".to_string(),
+            data: b"the-token".to_vec(),
+        };
+        let auth = SharedAuthentication::new(
+            Box::new(token),
+            Duration::from_secs(5),
+            crate::TokioExecutor,
+        );
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let admin = AdminClient::new(url, &TlsOptions::default(), Some(auth)).unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            while !request.ends_with("\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap().into());
+            }
+            request
+        };
+        let request = tokio::select! {
+            request = server => request,
+            _ = admin.get_schema("persistent://public/default/topic") => unreachable!(),
+        };
+        assert!(
+            request.contains("authorization: Bearer the-token\r\n"),
+            "{request}"
+        );
+    }
 }

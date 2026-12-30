@@ -2594,6 +2594,34 @@ mod tests {
         );
     }
 
+    /// The network, the name server or a certificate can work again at the next attempt. As in the
+    /// Java and C++ clients.
+    #[test]
+    fn all_failures_to_connect_are_temporary() {
+        use std::io::{Error, ErrorKind};
+
+        use crate::error::ConnectionError;
+
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::UnexpectedEof,
+            ErrorKind::HostUnreachable,
+            // a name that does not resolve, and a TLS error for a task that did not start the attempt
+            ErrorKind::Other,
+        ] {
+            let error = ConnectionError::from(Error::from(kind));
+            assert!(error.is_temporary(), "{error:?}");
+        }
+        assert!(ConnectionError::Decoding(String::new()).is_temporary());
+        #[cfg(any(feature = "tokio-runtime", feature = "async-std-runtime"))]
+        {
+            let no_certificate = native_tls::Certificate::from_pem(b"none").err().unwrap();
+            let tls = ConnectionError::from(no_certificate);
+            // the tasks that wait for the same connection get a copy, and must decide the same
+            assert!(tls.is_temporary() && tls.copy().is_temporary());
+        }
+    }
+
     #[test]
     fn a_refused_login_is_the_reason_before_the_errors_of_other_addresses() {
         use crate::{error::ConnectionError, proto::ServerError};
