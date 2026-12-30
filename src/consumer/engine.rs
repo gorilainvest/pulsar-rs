@@ -43,6 +43,7 @@ use crate::{
 };
 
 const UNACKED_REDELIVERY_TICK_INTERVAL: Duration = Duration::from_millis(500);
+const PAUSE_AFTER_CLOSE: Duration = Duration::from_millis(100);
 const DEAD_LETTER_PAUSE: Duration = Duration::from_secs(1);
 const MAX_DEAD_LETTER_PAUSE: Duration = Duration::from_secs(5 * 60);
 const SYSTEM_PROPERTY_REAL_TOPIC: &str = "REAL_TOPIC";
@@ -1485,7 +1486,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
         // should have logged "rx terminated" by now
 
-        let mut pause = self.pause_after_early_end();
+        let mut pause = self.pause_before_subscription();
         let mut current_retries = 0;
         loop {
             let error = match self.reconnect(pause, &mut current_retries).await {
@@ -1510,16 +1511,25 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
         }
     }
 
-    /// The pause before a new subscription if the connection ended soon after the last one. It gets
-    /// longer each time, up to `retry_delay`. For example, the broker can send a message again and
-    /// again that ends the connection. A seek also ends a subscription, but not the connection.
-    fn pause_after_early_end(&mut self) -> Duration {
-        if self.connection.is_valid() {
-            return Duration::ZERO;
-        }
+    /// The pause before a new subscription.
+    ///
+    /// If the connection still works, the broker closed only the consumer. It gets a moment, for
+    /// example to finish the unload of the topic, as from the producer and from the other clients. A
+    /// seek also closes the consumer.
+    ///
+    /// If the connection ended soon after the last subscription, the pause gets longer each time, up
+    /// to `retry_delay`. For example, the broker can send a message again and again that ends the
+    /// connection.
+    fn pause_before_subscription(&mut self) -> Duration {
         let longest = self.client.operation_retry_options.retry_delay;
-        if self.subscribed_at.elapsed() > longest {
+        let early = self.subscribed_at.elapsed() <= longest;
+        if !early {
             self.early_ends = 0;
+        }
+        if self.connection.is_valid() {
+            return PAUSE_AFTER_CLOSE.min(longest);
+        }
+        if !early {
             return Duration::ZERO;
         }
         let shortest = self.client.manager.connection_retry_options.min_backoff;
