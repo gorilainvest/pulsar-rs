@@ -170,6 +170,7 @@ pub async fn retry_subscribe_consumer<Exe: Executor>(
         consumer_id,
         consumer_name,
         options,
+        &mut 0,
     )
     .await?;
     send_initial_flow(connection, topic, consumer_id, batch_size).await?;
@@ -194,6 +195,8 @@ pub async fn send_initial_flow<Exe: Executor>(
 
 /// Subscribes the consumer without asking for messages: the broker sends none until a flow
 /// is sent, which lets the caller do work (re-sending acks) before that.
+///
+/// `current_retries` counts on, so that a caller that tries again has one limit for all attempts.
 pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
     client: &Pulsar<Exe>,
     connection: &mut Arc<Connection<Exe>>,
@@ -204,11 +207,11 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
     consumer_id: u64,
     consumer_name: &Option<String>,
     options: &ConsumerOptions,
+    current_retries: &mut u32,
 ) -> Result<UnboundedReceiver<Message>, Error> {
     *connection = client.manager.get_connection(&addr).await?;
     let (resolver, messages) = mpsc::unbounded();
     let mut guard = CreationGuard::new(connection, consumer_id, ConnectionSender::abandon_consumer);
-    let mut current_retries = 0u32;
     let start = Instant::now();
 
     loop {
@@ -233,11 +236,11 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
         {
             Ok(_) => {
                 guard.succeeded();
-                if current_retries > 0 {
+                if *current_retries > 0 {
                     let dur = (Instant::now() - start).as_secs();
                     info!(
                         "TopicConsumer::subscribe({topic}) success after {} retries over {dur} seconds",
-                        current_retries + 1,
+                        *current_retries + 1,
                     );
                 }
                 break;
@@ -250,14 +253,14 @@ pub async fn retry_subscribe_consumer_without_flow<Exe: Executor>(
                     &mut addr,
                     topic,
                     "TopicConsumer::subscribe",
-                    current_retries,
+                    *current_retries,
                     err,
                     || true,
                 )
                 .await?
             }
         }
-        current_retries += 1;
+        *current_retries += 1;
     }
     Ok(messages)
 }

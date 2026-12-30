@@ -25,6 +25,28 @@ pub enum Error {
     Admin(AdminError),
 }
 
+impl Error {
+    /// See [`ConnectionError::is_temporary`].
+    pub(crate) fn is_temporary(&self) -> bool {
+        match self {
+            Error::Connection(e)
+            | Error::Consumer(ConsumerError::Connection(e))
+            | Error::ServiceDiscovery(ServiceDiscoveryError::Connection(e)) => e.is_temporary(),
+            Error::ServiceDiscovery(ServiceDiscoveryError::Query(kind, _)) => matches!(
+                kind,
+                // the broker also answers the last one if it cannot check the permission now
+                Some(
+                    ServerError::TooManyRequests
+                        | ServerError::UnknownError
+                        | ServerError::AuthenticationError
+                        | ServerError::AuthorizationError
+                )
+            ),
+            _ => false,
+        }
+    }
+}
+
 impl From<ConnectionError> for Error {
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     fn from(err: ConnectionError) -> Self {
@@ -145,6 +167,19 @@ impl ConnectionError {
         }
     }
 
+    /// Whether the broker or the authentication provider refuses the login of the client. It usually
+    /// fails again with the same credentials, but this can also be a short problem.
+    pub(crate) fn is_refused_login(&self) -> bool {
+        matches!(
+            self,
+            ConnectionError::Authentication(AuthenticationError::Custom(_))
+                | ConnectionError::PulsarError(
+                    Some(ServerError::AuthenticationError | ServerError::AuthorizationError),
+                    _
+                )
+        )
+    }
+
     /// The same error for another task that waits for the same connection. TLS errors only keep
     /// their text.
     pub(crate) fn copy(&self) -> ConnectionError {
@@ -183,6 +218,38 @@ impl ConnectionError {
             ConnectionError::NotFound => ConnectionError::NotFound,
             ConnectionError::Canceled => ConnectionError::Canceled,
             ConnectionError::Shutdown => ConnectionError::Shutdown,
+        }
+    }
+
+    /// Whether a consumer that already worked tries again, because the client got no usable
+    /// connection or the broker is not able to answer now. This includes a refused login, as in the
+    /// Java, C++ and Go clients: the login worked before, and the login server or the broker can
+    /// refuse it for a short time.
+    pub(crate) fn is_temporary(&self) -> bool {
+        match self {
+            e if e.is_refused_login() => true,
+            ConnectionError::Io(_)
+            | ConnectionError::Disconnected
+            | ConnectionError::Decoding(_)
+            | ConnectionError::Tls(_)
+            | ConnectionError::NotFound
+            | ConnectionError::Canceled => true,
+            ConnectionError::PulsarError(kind, _) => matches!(
+                kind,
+                // The first one is also the answer of a proxy that does not reach its broker, and
+                // the last one of a broker with too many connections. `UnknownError` is any error
+                // that has no number of its own, for example of a topic that the broker did not
+                // load in time.
+                Some(
+                    ServerError::ServiceNotReady
+                        | ServerError::MetadataError
+                        | ServerError::PersistenceError
+                        | ServerError::TooManyRequests
+                        | ServerError::UnknownError
+                        | ServerError::NotAllowedError
+                )
+            ),
+            e => e.establish_retryable(),
         }
     }
 }

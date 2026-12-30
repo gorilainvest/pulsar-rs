@@ -127,6 +127,8 @@ pub(crate) enum Answer {
     Usual,
     /// These bytes, and nothing if there are none.
     Bytes(Vec<u8>),
+    /// The usual answer, and right after it the connection closes.
+    UsualThenClose,
     CloseConnection,
     /// Reads nothing more, but the connection stays open.
     StopReading,
@@ -176,17 +178,16 @@ impl FakeBroker {
                     let mut framed = tokio_util::codec::Framed::new(stream, crate::message::Codec);
                     while let Some(Ok(request)) = framed.next().await {
                         let command = request.command;
-                        let bytes = match answer(number, &command) {
-                            Answer::Usual => {
-                                Some(usual_answer(&command, &url).map_or(vec![], encode))
-                            }
-                            Answer::Bytes(bytes) => Some(bytes),
-                            Answer::CloseConnection => None,
+                        let usual = || usual_answer(&command, &url).map_or(vec![], encode);
+                        let (bytes, close) = match answer(number, &command) {
+                            Answer::Usual => (usual(), false),
+                            Answer::Bytes(bytes) => (bytes, false),
+                            Answer::UsualThenClose => (usual(), true),
+                            Answer::CloseConnection => (vec![], true),
                             Answer::StopReading => std::future::pending().await,
                         };
                         commands.lock().unwrap().push((number, command));
-                        let Some(bytes) = bytes else { break };
-                        if framed.get_mut().write_all(&bytes).await.is_err() {
+                        if framed.get_mut().write_all(&bytes).await.is_err() || close {
                             break;
                         }
                     }
@@ -223,6 +224,30 @@ pub(crate) fn encode(message: crate::message::Message) -> Vec<u8> {
     let mut bytes = Default::default();
     crate::message::Codec.encode(message, &mut bytes).unwrap();
     bytes.to_vec()
+}
+
+/// The bytes with which a broker refuses a login or, with its `request_id`, a request.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+pub(crate) fn refusal(request_id: u64, error: crate::proto::ServerError) -> Vec<u8> {
+    use crate::proto::{base_command::Type, BaseCommand, CommandError};
+
+    encode(crate::message::Message {
+        command: BaseCommand {
+            r#type: Type::Error as i32,
+            error: Some(CommandError {
+                request_id,
+                error: error as i32,
+                message: "refused by the test".to_owned(),
+            }),
+            ..Default::default()
+        },
+        payload: None,
+    })
 }
 
 /// An answer to a lookup.

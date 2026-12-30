@@ -2043,9 +2043,11 @@ mod tests {
             let mut consumer = new_consumer(&client, &topic, sub_type, 1000, None).await;
             let mut received = Vec::new();
             loop {
-                // copies come right after the reconnection
+                // Copies come right after the reconnection. But Pulsar 3.2.4 sometimes does not
+                // answer the new subscription, if it checks the old connection while that one
+                // closes. The client tries again after the operation timeout of 30 s.
                 let done = received.last() == Some(&99);
-                let wait = Duration::from_secs(if done { 1 } else { 15 });
+                let wait = Duration::from_secs(if done { 1 } else { 45 });
                 let Ok(msg) = recv_within(&mut consumer, wait).await else {
                     break;
                 };
@@ -4693,28 +4695,494 @@ mod tests {
         subscribes_again(&mut consumer, &broker).await;
     }
 
+    /// A consumer that loses its first connection with the first flow. `answer` is for the others.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn reconnecting_consumer(
+        max_retries: Option<u32>,
+        answer: impl Fn(usize, &crate::message::BaseCommand) -> crate::test_utils::Answer
+            + Send
+            + Sync
+            + 'static,
+    ) -> (
+        Consumer<TestData, TokioExecutor>,
+        crate::test_utils::FakeBroker,
+    ) {
+        use crate::test_utils::Answer;
+
+        reconnecting_consumer_with(
+            None,
+            max_retries,
+            move |connection, command| match connection {
+                0 if command.flow.is_none() => Answer::Usual,
+                0 => Answer::CloseConnection,
+                _ => answer(connection, command),
+            },
+        )
+        .await
+    }
+
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn reconnecting_consumer_with(
+        durable: Option<bool>,
+        max_retries: Option<u32>,
+        answer: impl Fn(usize, &crate::message::BaseCommand) -> crate::test_utils::Answer
+            + Send
+            + Sync
+            + 'static,
+    ) -> (
+        Consumer<TestData, TokioExecutor>,
+        crate::test_utils::FakeBroker,
+    ) {
+        let broker = crate::test_utils::FakeBroker::start(answer).await;
+        let client: Pulsar<_> = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: Duration::from_secs(1),
+                retry_delay: Duration::from_millis(100),
+                max_retries,
+            })
+            .build()
+            .await
+            .unwrap();
+        let consumer = client
+            .consumer()
+            .with_topic("topic")
+            .with_subscription("sub")
+            .with_subscription_type(SubType::Shared)
+            .with_options(ConsumerOptions {
+                durable,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        (consumer, broker)
+    }
+
+    /// The connections that the broker got, without the first one.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn reconnections(broker: &crate::test_utils::FakeBroker) -> usize {
+        broker.commands(|c| c.connect.clone()).len() - 1
+    }
+
     /// A proxy or a load balancer without its broker accepts connections and closes them. As
     /// `testConsumerReconnect` of the Java client.
     #[tokio::test]
-    #[ignore = "the consumer stops after one failed reconnection, unless it was refused or timed out"]
     #[cfg(any(
         feature = "tokio-runtime",
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
     async fn a_consumer_goes_on_after_some_failed_reconnections() {
-        use crate::test_utils::{Answer, FakeBroker};
+        use crate::test_utils::Answer;
 
-        let broker = FakeBroker::start(|connection, command| match connection {
-            0 if command.flow.is_none() => Answer::Usual,
-            0..=2 => Answer::CloseConnection,
-            _ => Answer::Usual,
+        let (mut consumer, broker) =
+            reconnecting_consumer(None, |connection, _| match connection {
+                1..=5 => Answer::CloseConnection,
+                _ => Answer::Usual,
+            })
+            .await;
+        subscribes_again(&mut consumer, &broker).await;
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_goes_on_after_a_connection_that_ends_before_its_flow() {
+        use crate::test_utils::Answer;
+
+        // the client does not always see the end before its flow, so some connections end that way
+        const LOST: usize = 8;
+        let (mut consumer, broker) =
+            reconnecting_consumer(None, |connection, command| match connection {
+                1..=LOST if command.subscribe.is_some() => Answer::UsualThenClose,
+                _ => Answer::Usual,
+            })
+            .await;
+        let flows_again = async {
+            while !broker.commands(|c| c.flow).iter().any(|(n, _)| *n > LOST) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            next = consumer.next() => panic!("the consumer stopped: {:?}", next.map(|m| m.err())),
+            flow = tokio::time::timeout(RECOVERY_TIMEOUT, flows_again) => flow.unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_stops_when_its_retries_are_exhausted() {
+        use crate::test_utils::Answer;
+
+        let (mut consumer, broker) =
+            reconnecting_consumer(Some(2), |_, _| Answer::CloseConnection).await;
+        let next = tokio::time::timeout(RECOVERY_TIMEOUT, consumer.next()).await;
+        let error = next.expect("the consumer still tries").unwrap();
+        assert!(error.is_err());
+        let next = tokio::time::timeout(RECOVERY_TIMEOUT, consumer.next()).await;
+        assert!(next.unwrap().is_none());
+        assert_eq!(reconnections(&broker), 3);
+    }
+
+    /// The application must know why, for example to ask for a new token.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_stops_with_the_reason_if_its_login_is_refused_too_often() {
+        use crate::{error::ServiceDiscoveryError, proto::ServerError, test_utils::Answer};
+
+        let (mut consumer, broker) = reconnecting_consumer(Some(2), |_, _| {
+            Answer::Bytes(crate::test_utils::refusal(
+                0,
+                ServerError::AuthenticationError,
+            ))
+        })
+        .await;
+        let next = tokio::time::timeout(RECOVERY_TIMEOUT, consumer.next()).await;
+        match next.expect("the consumer still tries").unwrap().err() {
+            Some(Error::ServiceDiscovery(ServiceDiscoveryError::Connection(
+                crate::error::ConnectionError::PulsarError(
+                    Some(ServerError::AuthenticationError),
+                    _,
+                ),
+            ))) => {}
+            other => panic!("expected the answer of the broker, got {other:?}"),
+        }
+        assert_eq!(reconnections(&broker), 3);
+    }
+
+    /// The login worked before, so the login server or the broker can have a short problem. As
+    /// `testConsumerReconnect` of the Java client, but with a refusal of the login and of the lookup.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_goes_on_after_a_refused_login() {
+        use std::sync::atomic::Ordering;
+
+        use crate::{
+            proto::{command_lookup_topic_response::LookupType, ServerError},
+            test_utils::{encode, lookup_answer, refusal, Answer},
+        };
+
+        const REFUSED: std::ops::Range<usize> = 1..4;
+        for (login_error, lookup_error) in [
+            (
+                ServerError::AuthenticationError,
+                ServerError::AuthenticationError,
+            ),
+            (
+                ServerError::AuthorizationError,
+                ServerError::AuthorizationError,
+            ),
+            // too many connections, and any error without a number of its own
+            (ServerError::NotAllowedError, ServerError::UnknownError),
+        ] {
+            let lookups = std::sync::atomic::AtomicUsize::new(0);
+            let (mut consumer, broker) = reconnecting_consumer(None, move |connection, command| {
+                if REFUSED.contains(&connection) {
+                    return Answer::Bytes(refusal(0, login_error));
+                }
+                match &command.lookup_topic {
+                    Some(lookup) if lookups.fetch_add(1, Ordering::Relaxed) < 2 => {
+                        let mut answer =
+                            lookup_answer(lookup.request_id, LookupType::Failed, "", false);
+                        let response = answer.command.lookup_topic_response.as_mut().unwrap();
+                        response.error = Some(lookup_error as i32);
+                        Answer::Bytes(encode(answer))
+                    }
+                    _ => Answer::Usual,
+                }
+            })
+            .await;
+            let flows_again = async {
+                while broker.commands(|c| c.flow).len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                next = consumer.next() => {
+                    panic!("{login_error:?}: the consumer stopped: {:?}", next.map(|m| m.err()))
+                }
+                flow = tokio::time::timeout(RECOVERY_TIMEOUT, flows_again) => flow.unwrap(),
+            }
+        }
+    }
+
+    /// The usual answers, but no broker has the topic yet, so a lookup goes on without an end.
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    fn no_broker_has_the_topic(command: &crate::message::BaseCommand) -> crate::test_utils::Answer {
+        use crate::{
+            proto::{command_lookup_topic_response::LookupType, ServerError},
+            test_utils::{encode, lookup_answer, Answer},
+        };
+
+        let Some(lookup) = &command.lookup_topic else {
+            return Answer::Usual;
+        };
+        let mut answer = lookup_answer(lookup.request_id, LookupType::Failed, "", false);
+        let response = answer.command.lookup_topic_response.as_mut().unwrap();
+        response.error = Some(ServerError::ServiceNotReady as i32);
+        Answer::Bytes(encode(answer))
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_can_close_while_it_has_no_connection() {
+        use crate::test_utils::Answer;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Missing {
+            Connection,
+            // one long attempt
+            Topic,
+            // the connection works, but does not know the consumer
+            Subscription,
+        }
+
+        for missing in [Missing::Connection, Missing::Topic, Missing::Subscription] {
+            let (mut consumer, broker) = reconnecting_consumer(None, move |_, command| {
+                match (missing, &command.subscribe) {
+                    (Missing::Connection, _) => Answer::CloseConnection,
+                    (Missing::Subscription, Some(subscribe)) => {
+                        let error = crate::proto::ServerError::MetadataError;
+                        Answer::Bytes(crate::test_utils::refusal(subscribe.request_id, error))
+                    }
+                    (Missing::Topic, _) => no_broker_has_the_topic(command),
+                    _ => Answer::Usual,
+                }
+            })
+            .await;
+            let attempts = || match missing {
+                Missing::Connection => reconnections(&broker),
+                Missing::Topic => broker.commands(|c| c.lookup_topic.clone()).len(),
+                Missing::Subscription => broker.commands(|c| c.subscribe.clone()).len(),
+            };
+            let some_attempts = async {
+                while attempts() < 4 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let some_attempts = tokio::time::timeout(RECOVERY_TIMEOUT, some_attempts).await;
+            some_attempts.expect("the consumer does not try again");
+            let closed = tokio::time::timeout(Duration::from_secs(5), consumer.close()).await;
+            // the broker does not know the consumer
+            let closed = closed.expect("still waiting for a connection");
+            assert!(
+                closed.is_err(),
+                "no {missing:?}: closed, but it subscribes again"
+            );
+
+            drop(consumer);
+            // the operation timeout, and some time to spare
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let last = attempts();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(attempts(), last, "still tries to reconnect");
+        }
+    }
+
+    /// The broker closes the consumer of the first topic, and then refuses it.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_topic_without_a_subscription_does_not_keep_the_others_open() {
+        use crate::{
+            message::{proto, BaseCommand, Message},
+            test_utils::{encode, refusal, Answer, FakeBroker},
+        };
+
+        let first = std::sync::Mutex::new(None);
+        let broker = FakeBroker::start(move |_, command| {
+            let mut first = first.lock().unwrap();
+            match command {
+                BaseCommand {
+                    subscribe: Some(subscribe),
+                    ..
+                } if subscribe.topic.ends_with("first") => {
+                    if first.replace(subscribe.consumer_id).is_some() {
+                        let error = proto::ServerError::MetadataError;
+                        return Answer::Bytes(refusal(subscribe.request_id, error));
+                    }
+                }
+                BaseCommand {
+                    flow: Some(flow), ..
+                } if *first == Some(flow.consumer_id) => {
+                    let command = BaseCommand {
+                        r#type: proto::base_command::Type::CloseConsumer as i32,
+                        close_consumer: Some(proto::CommandCloseConsumer {
+                            consumer_id: flow.consumer_id,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    let payload = None;
+                    return Answer::Bytes(encode(Message { command, payload }));
+                }
+                _ => {}
+            }
+            Answer::Usual
         })
         .await;
         let builder = Pulsar::builder(&broker.url, TokioExecutor);
         let client: Pulsar<_> = builder.build().await.unwrap();
-        let mut consumer = new_consumer(&client, "topic", SubType::Shared, 1000, None).await;
-        subscribes_again(&mut consumer, &broker).await;
+        let mut consumer: Consumer<TestData, _> = client
+            .consumer()
+            .with_topics(["first", "second"])
+            .with_subscription("sub")
+            .build()
+            .await
+            .unwrap();
+        let subscriptions = || broker.commands(|c| c.subscribe.clone());
+        let refused = async {
+            while subscriptions().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let refused = tokio::time::timeout(RECOVERY_TIMEOUT, refused).await;
+        refused.expect("the consumer does not subscribe again");
+
+        let closed = tokio::time::timeout(DEFAULT_RECV_TIMEOUT, consumer.close()).await;
+        assert!(closed.expect("still waiting for the first topic").is_err());
+        let second = subscriptions().into_iter().map(|(_, s)| s);
+        let second = second.filter(|s| s.topic.ends_with("second"));
+        let second: Vec<_> = second.map(|s| s.consumer_id).collect();
+        let closed = broker.commands(|c| Some(c.close_consumer.as_ref()?.consumer_id));
+        assert!(closed.iter().any(|(_, id)| second == [*id]), "{closed:?}");
+    }
+
+    /// For example, the broker loads the topic, or too many clients come back at the same time.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_consumer_goes_on_after_a_temporary_refusal() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::{proto::ServerError, test_utils::Answer};
+
+        for error in [
+            ServerError::MetadataError,
+            ServerError::PersistenceError,
+            ServerError::TooManyRequests,
+            ServerError::UnknownError,
+            ServerError::AuthorizationError,
+            ServerError::NotAllowedError,
+        ] {
+            let refusals = AtomicUsize::new(0);
+            let (mut consumer, broker) =
+                reconnecting_consumer(None, move |_, command| match &command.subscribe {
+                    Some(subscribe) if refusals.fetch_add(1, Ordering::Relaxed) < 3 => {
+                        Answer::Bytes(crate::test_utils::refusal(subscribe.request_id, error))
+                    }
+                    _ => Answer::Usual,
+                })
+                .await;
+            let flows_again = async {
+                while broker.commands(|c| c.flow).len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                next = consumer.next() => {
+                    panic!("{error:?}: the consumer stopped: {:?}", next.map(|m| m.err()))
+                }
+                flow = tokio::time::timeout(RECOVERY_TIMEOUT, flows_again) => flow.unwrap(),
+            }
+        }
+    }
+
+    /// The broker ignores an ack before the new subscription, and would send the message again.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn an_ack_during_an_outage_reaches_the_broker() {
+        use crate::test_utils::Answer;
+
+        const OUTAGE: usize = 10;
+        for durable in [true, false] {
+            let (mut consumer, broker) =
+                reconnecting_consumer_with(Some(durable), None, |connection, command| {
+                    match (connection, &command.flow) {
+                        (0, Some(flow)) => {
+                            let entry = |id| entry_on_the_wire(flow.consumer_id, id, None);
+                            Answer::Bytes((0..2).flat_map(entry).collect())
+                        }
+                        (0, None) if command.ack.is_some() => Answer::CloseConnection,
+                        (1..OUTAGE, _) => Answer::CloseConnection,
+                        _ => Answer::Usual,
+                    }
+                })
+                .await;
+            let first = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            let second = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+            consumer.ack(&first.unwrap()).await.unwrap(); // ends the connection
+            let outage = async {
+                while reconnections(&broker) < 2 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(RECOVERY_TIMEOUT, outage)
+                .await
+                .unwrap();
+            consumer.ack(&second.unwrap()).await.unwrap();
+
+            let entries = || {
+                let acks = broker.commands(|c| c.ack.clone());
+                let new = acks.into_iter().filter(|(n, _)| *n >= OUTAGE);
+                let entries = new
+                    .flat_map(|(_, ack)| ack.message_id)
+                    .map(|id| id.entry_id);
+                entries.collect::<Vec<_>>()
+            };
+            let acked = async {
+                while !entries().contains(&1) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let acked = tokio::time::timeout(RECOVERY_TIMEOUT, acked).await;
+            assert!(acked.is_ok(), "durable: {durable}, acked: {:?}", entries());
+        }
     }
 
     /// Both consumers must also get some keys when they subscribe again. As

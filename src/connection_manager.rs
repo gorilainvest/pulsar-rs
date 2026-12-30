@@ -65,9 +65,12 @@ impl Default for ConnectionRetryOptions {
 pub struct OperationRetryOptions {
     /// time limit to receive an answer to a Pulsar operation
     pub operation_timeout: Duration,
-    /// delay between operation retries after a ServiceNotReady error
+    /// delay between operation retries after a ServiceNotReady error, and between the attempts of
+    /// a consumer to reconnect
     pub retry_delay: Duration,
     /// maximum number of operation retries. None indicates infinite retries
+    ///
+    /// A consumer that could not reconnect with this number of retries stops with the last error.
     pub max_retries: Option<u32>,
 }
 

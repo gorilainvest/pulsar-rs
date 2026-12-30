@@ -1101,11 +1101,6 @@ impl<Exe: Executor> Connection<Exe> {
                     "pulsar+ssl" => Some(6651),
                     _ => None,
                 })
-                .map_err(|e| {
-                    error!("could not look up address: {:?}", e);
-                    e
-                })
-                .ok()
                 .map(|mut v| {
                     v.shuffle(&mut thread_rng());
                     v
@@ -1113,7 +1108,11 @@ impl<Exe: Executor> Connection<Exe> {
             })
             .await
         {
-            Some(Some(addresses)) if !addresses.is_empty() => addresses,
+            Some(Ok(addresses)) if !addresses.is_empty() => addresses,
+            Some(Err(e)) => {
+                error!("could not look up address: {:?}", e);
+                return Err(e.into());
+            }
             _ => return Err(ConnectionError::NotFound),
         };
 
@@ -1159,25 +1158,20 @@ impl<Exe: Executor> Connection<Exe> {
             return Ok(Connection { id, url, sender });
         }
 
-        let mut fatal_errors = vec![];
-        let mut retryable_errors = vec![];
-        for e in errors.into_iter() {
-            if e.establish_retryable() {
-                retryable_errors.push(e);
-            } else {
-                fatal_errors.push(e);
-            }
-        }
+        error!("could not connect to {url}: {errors:?}");
+        Err(Self::reason(errors))
+    }
 
-        if retryable_errors.is_empty() {
-            error!("connection error, not retryable: {:?}", fatal_errors);
-            Err(ConnectionError::Io(std::io::Error::other(
-                "fatal error when connecting to the Pulsar server",
-            )))
-        } else {
-            warn!("retry establish connection on: {:?}", retryable_errors);
-            Err(retryable_errors.into_iter().next().unwrap())
-        }
+    /// The error that decides whether the client tries again, from one for each address. A refused
+    /// login says more than an address where nobody answers, for example the second one of
+    /// `localhost`. But one address that has too many connections must not end the attempts.
+    fn reason(mut errors: Vec<ConnectionError>) -> ConnectionError {
+        let refused = errors.iter().position(ConnectionError::is_refused_login);
+        let retryable = || errors.iter().position(ConnectionError::establish_retryable);
+        let temporary = || errors.iter().position(ConnectionError::is_temporary);
+        let reason = refused.or_else(retryable).or_else(temporary);
+        let reason = reason.unwrap_or(0);
+        errors.swap_remove(reason)
     }
 
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
@@ -2527,6 +2521,70 @@ mod tests {
             result.unwrap();
         }
         assert!(connection.is_valid());
+    }
+
+    /// A wrong token and a wrong host must not look the same.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_failed_connection_tells_the_reason() {
+        use crate::{
+            error::ConnectionError,
+            proto::ServerError,
+            test_utils::{refusal, Answer, FakeBroker},
+        };
+
+        let connect = |url: String| async move {
+            let build = crate::Pulsar::builder(url, TokioExecutor).build();
+            let built = tokio::time::timeout(Duration::from_secs(30), build).await;
+            match built.expect("still tries to connect").map(|_| ()) {
+                Err(crate::Error::Connection(e)) => e,
+                other => panic!("expected a connection error, got {other:?}"),
+            }
+        };
+        let broker =
+            FakeBroker::start(|_, _| Answer::Bytes(refusal(0, ServerError::AuthenticationError)));
+        // on some systems, this is also `::1`, where nobody listens
+        let refused = connect(broker.await.url.replace("127.0.0.1", "localhost")).await;
+        assert!(
+            matches!(
+                refused,
+                ConnectionError::PulsarError(Some(ServerError::AuthenticationError), _)
+            ),
+            "{refused:?}"
+        );
+        let unknown_host = connect("pulsar://broker.invalid:6650".to_owned()).await;
+        assert!(
+            matches!(unknown_host, ConnectionError::Io(_)),
+            "{unknown_host:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_login_is_the_reason_before_the_errors_of_other_addresses() {
+        use crate::{error::ConnectionError, proto::ServerError};
+
+        let down = || std::io::Error::from(std::io::ErrorKind::ConnectionRefused).into();
+        let answer = |kind| ConnectionError::PulsarError(Some(kind), None);
+        let reason = |errors| super::Connection::<TokioExecutor>::reason(errors);
+
+        let full = || answer(ServerError::NotAllowedError);
+        assert!(reason(vec![full(), down()]).establish_retryable());
+        assert!(reason(vec![down(), full()]).establish_retryable());
+        assert!(reason(vec![full(), full()]).is_temporary());
+        let old = || answer(ServerError::UnsupportedVersionError);
+        assert!(reason(vec![old(), ConnectionError::Disconnected]).is_temporary());
+        assert!(!reason(vec![old(), old()]).is_temporary());
+        for refusal in [
+            ServerError::AuthenticationError,
+            ServerError::AuthorizationError,
+        ] {
+            let reason = reason(vec![full(), down(), answer(refusal)]);
+            assert!(reason.is_refused_login(), "{reason:?}");
+        }
     }
 
     /// Without this flag the broker does not ask for a new token when the old one expires, and
