@@ -724,6 +724,38 @@ mod tests {
         assert_matches!(error, PulsarError::Producer(ProducerError::Closed));
     }
 
+    /// As in the Java client. The messages that are too large never leave the client.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn flush_returns_the_error_of_the_last_batch_once() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("test_flush_error_{}", rand::random::<u32>());
+        let too_large = "x".repeat(6_000_000);
+        for (case, batch_size, messages, fails) in [
+            ("the flush sends it", 100, vec!["0", &too_large], true),
+            ("it was full before", 2, vec!["0", &too_large], true),
+            ("the next one works", 2, vec!["0", &too_large, "1"], false),
+        ] {
+            let mut producer =
+                create_batched_producer(pulsar.clone(), &topic, Some(batch_size), None, None).await;
+            let mut send_futures = send_messages(&mut producer, messages).await;
+            match producer.send_batch().await {
+                Err(PulsarError::Producer(ProducerError::Batch(_))) if fails => {}
+                Ok(()) if !fails => {}
+                result => panic!("{case}: {result:?}"),
+            }
+            let error = send_futures.swap_remove(1).await.err().unwrap();
+            assert_matches!(error, PulsarError::Producer(ProducerError::Batch(_)));
+
+            let result = producer.send_batch().await;
+            assert!(result.is_ok(), "{case}, second flush: {result:?}");
+        }
+    }
+
     async fn create_batched_producer<Exe>(
         pulsar: Pulsar<Exe>,
         topic: &str,
@@ -915,6 +947,83 @@ mod tests {
                 assert_eq!(last_msg_id.ledger_id, msg_id.ledger_id);
                 assert_eq!(last_msg_id.entry_id, msg_id.entry_id);
             }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn flush_waits_for_all_partitions_if_one_fails() {
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("test_flush_all_parts_{}", rand::random::<u32>());
+        test_utils::create_partitioned_topic("public", "default", &topic, 2).await;
+        let mut producer =
+            create_batched_producer(pulsar.clone(), &topic, Some(100), None, None).await;
+        // one for each partition, and the first one fails without the broker
+        let too_large = "x".repeat(6_000_000);
+        let mut send_futures = send_messages(&mut producer, vec![&too_large, "0"]).await;
+
+        let error = producer.send_batch().await.err().unwrap();
+        assert_matches!(error, PulsarError::Producer(ProducerError::Batch(_)));
+        let receipt = send_futures[1].0.try_recv().unwrap();
+        receipt.expect("the flush waits for it").unwrap();
+    }
+
+    /// The consumer has to know the compression of a batch from its metadata.
+    #[tokio::test]
+    #[cfg(all(
+        any(
+            feature = "lz4",
+            feature = "flate2",
+            feature = "zstd",
+            feature = "snap"
+        ),
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn batches_with_each_compression_arrive() {
+        use crate::compression::Compression;
+
+        let pulsar = test_utils::new_pulsar().await;
+        let topic = format!("test_batch_compression_{}", rand::random::<u32>());
+        let mut consumer: Consumer<String, _> =
+            pulsar.consumer().with_topic(&topic).build().await.unwrap();
+        for compression in [
+            Compression::None,
+            #[cfg(feature = "lz4")]
+            Compression::Lz4(Default::default()),
+            #[cfg(feature = "flate2")]
+            Compression::Zlib(Default::default()),
+            #[cfg(feature = "zstd")]
+            Compression::Zstd(Default::default()),
+            #[cfg(feature = "snap")]
+            Compression::Snappy(Default::default()),
+        ] {
+            let mut producer = pulsar
+                .producer()
+                .with_topic(&topic)
+                .with_options(ProducerOptions {
+                    batch_size: Some(3),
+                    compression: Some(compression.clone()),
+                    ..Default::default()
+                })
+                .build()
+                .await
+                .unwrap();
+            let messages = vec!["0", "1", "2"];
+            let send_futures = send_messages(&mut producer, messages.clone()).await;
+            try_join_all(send_futures).await.unwrap();
+            assert_eq!(
+                receive_messages(&mut consumer, 3, 5000).await,
+                messages,
+                "{compression:?}"
+            );
         }
     }
 }

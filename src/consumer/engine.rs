@@ -1248,7 +1248,12 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
                     use flate2::read::ZlibDecoder;
 
-                    let mut d = ZlibDecoder::new(&payload.data[..]);
+                    // the Java client ends the stream without an end marker
+                    let size = payload
+                        .metadata
+                        .uncompressed_size
+                        .map_or(u64::MAX, u64::from);
+                    let mut d = ZlibDecoder::new(&payload.data[..]).take(size);
                     let mut decompressed_payload = Vec::new();
                     d.read_to_end(&mut decompressed_payload)
                         .map_err(ConsumerError::Io)?;

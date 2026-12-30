@@ -2379,6 +2379,46 @@ mod tests {
         wait_for_stat(&topic, |s| s["msgBacklog"].as_u64(), 20).await;
     }
 
+    /// The bytes are from `TestJavaCompatibility` of the Go client, which got them from the Java
+    /// client.
+    #[tokio::test]
+    #[cfg(all(
+        feature = "flate2",
+        any(
+            feature = "tokio-runtime",
+            feature = "tokio-rustls-runtime-aws-lc-rs",
+            feature = "tokio-rustls-runtime-ring"
+        )
+    ))]
+    async fn a_zlib_message_of_the_java_client_is_decompressed() {
+        use crate::test_utils::{encode, Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|_, command| match &command.flow {
+            Some(flow) => Answer::Bytes(encode(crate::message::Message {
+                command: message_command(flow.consumer_id, 1),
+                payload: Some(Ok(Payload {
+                    metadata: proto::MessageMetadata {
+                        compression: Some(proto::CompressionType::Zlib as i32),
+                        uncompressed_size: Some(5),
+                        ..Default::default()
+                    },
+                    data: b"\x78\x9c\xca\x48\xcd\xc9\xc9\x07\x00\x00\x00\xff\xff".to_vec(),
+                })),
+            })),
+            None => Answer::Usual,
+        })
+        .await;
+        let builder = Pulsar::builder(&broker.url, TokioExecutor);
+        let client: Pulsar<_> = builder.build().await.unwrap();
+        let mut consumer: Consumer<String, _> = batch_consumer(&client, "topic", SubType::Shared)
+            .build()
+            .await
+            .unwrap();
+
+        let msg = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+        assert_eq!(msg.unwrap().deserialize().unwrap(), "hello");
+    }
+
     /// The other clients ack such a message with `ChecksumMismatch` and go on. Ending the
     /// connection stops everything else on it, and the broker sends the same message again. The
     /// application gets only the next message.

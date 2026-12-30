@@ -12,7 +12,7 @@ use std::{
 use base64::Engine;
 use futures::{
     channel::{mpsc, oneshot},
-    future::{self, try_join_all, Either},
+    future::{self, join_all, try_join_all, Either},
     lock::{Mutex, MutexGuard},
     pin_mut,
     task::{Context, Poll},
@@ -509,15 +509,22 @@ impl<Exe: Executor> Producer<Exe> {
         }
     }
 
-    /// sends the current batch of messages
+    /// Sends the current batch of messages, and waits for its receipt.
+    ///
+    /// If the last batch failed, this function returns [`ProducerError::Batch`], also if that batch
+    /// was full and sent before. It returns each error only once. If an earlier batch failed, only
+    /// the [`SendFuture`]s of its messages have the error.
+    ///
+    /// On a partitioned topic, this function waits for all partitions, also if one of them fails.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub async fn send_batch(&mut self) -> Result<(), Error> {
         match &mut self.inner {
             ProducerInner::Single(p) => p.send_batch().await,
             ProducerInner::Partitioned(p) => {
-                try_join_all(p.producers.iter_mut().map(|p| p.send_batch()))
+                join_all(p.producers.iter_mut().map(|p| p.send_batch()))
                     .await
-                    .map(drop)
+                    .into_iter()
+                    .collect()
             }
         }
     }
@@ -743,11 +750,11 @@ impl<Exe: Executor> TopicProducer<Exe> {
     async fn send_batch(&mut self) -> Result<(), Error> {
         match &mut self.batch.as_mut().map(|batch| &mut batch.msg_sender) {
             Some(msg_sender) => {
-                let (tx, rx) = oneshot::channel::<()>();
+                let (tx, rx) = oneshot::channel();
                 let item = BatchItem::Flush(tx);
                 let _ = msg_sender.send(item).await;
-                let _ = rx.await; // ignore any error
-                Ok(())
+                // without an answer, the tasks that send the batches have ended
+                Ok(rx.await.unwrap_or(Err(ProducerError::Closed))?)
             }
             None if self.options.enabled_batching() => Err(ProducerError::Closed.into()),
             _ => Err(ProducerError::Custom("not a batching producer".to_string()).into()),
@@ -1596,7 +1603,7 @@ enum BatchItem {
         oneshot::Sender<Result<CommandSendReceipt, Error>>,
         BatchedMessage,
     ),
-    Flush(oneshot::Sender<()>),
+    Flush(oneshot::Sender<Result<(), ProducerError>>),
 }
 
 struct Batch {
@@ -1677,6 +1684,8 @@ async fn message_send_loop<Exe>(
     Exe: Executor,
 {
     let producer_id = connection.id;
+    // of the last batch, until a flush returns it
+    let mut last_result = Ok(());
     loop {
         match msg_receiver.next().await {
             Some(mut batch_items) => {
@@ -1715,7 +1724,7 @@ async fn message_send_loop<Exe>(
                 }
                 if counter == 0 {
                     if let Some(flush_tx) = flush_tx {
-                        let _ = flush_tx.send(());
+                        let _ = flush_tx.send(std::mem::replace(&mut last_result, Ok(())));
                     }
                     continue;
                 }
@@ -1743,9 +1752,7 @@ async fn message_send_loop<Exe>(
                             }
                             let _ = tx.send(Ok(receipt));
                         }
-                        if let Some(flush_tx) = flush_tx {
-                            let _ = flush_tx.send(());
-                        }
+                        last_result = Ok(());
                     }
                     Err(e) => {
                         let error = Arc::new(e);
@@ -1753,8 +1760,12 @@ async fn message_send_loop<Exe>(
                             let _ =
                                 tx.send(Err(Error::Producer(ProducerError::Batch(error.clone()))));
                         }
+                        last_result = Err(ProducerError::Batch(error));
                     }
                 };
+                if let Some(flush_tx) = flush_tx {
+                    let _ = flush_tx.send(std::mem::replace(&mut last_result, Ok(())));
+                }
             }
             None => {
                 debug!("producer {producer_id} message_send_loop: channel closed, exiting");
