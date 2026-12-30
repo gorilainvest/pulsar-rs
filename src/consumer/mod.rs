@@ -2617,8 +2617,8 @@ mod tests {
             let subscribed = broker.commands(|c| c.subscribe.clone()).len();
             let asked = broker.commands(|c| c.consumer_stats).len();
             let counts = match stats {
-                // it subscribes again without a question
-                Stats::Permits if durable && !topic.starts_with("non-persistent") => (2, 0),
+                // the broker sends it everything again that is not acked
+                Stats::Error if durable => (2, 1),
                 Stats::Permits | Stats::Error => (1, 1),
                 Stats::CloseConnection => (2, 1),
             };
@@ -2629,16 +2629,15 @@ mod tests {
         };
         let non_persistent = "non-persistent://public/default/topic";
         futures::join!(
-            // a full window for the new subscription
-            case("topic", true, 30, Stats::Permits, [10, 10]),
-            // A reader would start at its first position again, and maybe get the same batch. The
-            // broker has 10 - 5 - 30 permits.
+            // the broker has 10 - 5 - 30 permits
+            case("topic", true, 30, Stats::Permits, [10, 35]),
             case("topic", false, 30, Stats::Permits, [10, 35]),
-            // the broker does not store the messages that come before the new subscription
             case(non_persistent, true, 30, Stats::Permits, [10, 35]),
             // the broker has no permits, and three messages wait in the client
             case("topic", false, 2, Stats::Permits, [10, 7]),
-            // 5 for the messages, 1 and 10 for the batch
+            // A full window for the new subscription. A reader would start at its first position
+            // again, and maybe get the same batch: 5 for the messages, 1 and 10 for the batch.
+            case("topic", true, 10, Stats::Error, [10, 10]),
             case("topic", false, 10, Stats::Error, [10, 16]),
             case("topic", false, 30, Stats::CloseConnection, [10, 10]),
         );

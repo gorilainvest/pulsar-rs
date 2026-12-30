@@ -964,19 +964,17 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             error!("ack error: {:?}", e);
         }
         if damaged.permits.is_none() {
-            // the broker can be without permits
-            if self.new_subscription_goes_on() {
-                // starts with a full window
-                self.reconnect_requested = true;
-            } else {
-                // on the heap, because the engine needs almost 2 MB of stack in a debug build
-                Box::pin(self.ask_for_permits()).await;
-            }
+            // The broker can be without permits. On the heap, because the engine needs almost 2 MB of
+            // stack in a debug build.
+            Box::pin(self.ask_for_permits()).await;
         }
     }
 
     /// Sets `remaining_messages` to what the broker knows. The messages that come during the request
     /// make this too low, but then the consumer only holds more messages.
+    ///
+    /// A new subscription also starts with a full window, but the broker sends everything again that
+    /// is not acked, also what the application still holds.
     async fn ask_for_permits(&mut self) {
         if self.messages_rx.is_none() {
             // For example, the application closed the consumer. The broker closes the connection if
@@ -995,9 +993,13 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                     "The broker did not tell the permits of consumer {}: {stats:?}",
                     self.debug_format()
                 );
-                // Usually the connection is dead, and the new subscription starts with a full window.
-                // Otherwise, count the batch as a full window.
-                self.remaining_messages -= self.batch_size as i64;
+                if self.new_subscription_goes_on() {
+                    self.reconnect_requested = true;
+                } else {
+                    // Usually the connection is dead, and the new subscription starts with a full
+                    // window. Otherwise, count the batch as a full window.
+                    self.remaining_messages -= self.batch_size as i64;
+                }
             }
         }
     }
@@ -2111,39 +2113,42 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn a_reader_gets_the_permits_of_a_damaged_batch_from_the_broker() {
-        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
-        engine.topic = format!("reader_permits_{}", rand::random::<u32>());
-        engine.options = ConsumerOptions::default()
-            .durable(false)
-            .with_initial_position(crate::consumer::InitialPosition::Earliest);
-        for batch_size in [3, 30] {
-            let options = crate::ProducerOptions {
-                batch_size: Some(batch_size),
-                ..Default::default()
-            };
-            let producer = engine.client.producer().with_topic(&engine.topic);
-            let mut producer = producer.with_options(options).build().await.unwrap();
-            let mut receipts = Vec::new();
-            for _ in 0..batch_size {
-                receipts.push(producer.send_non_blocking("data").await.unwrap());
+    async fn a_consumer_gets_the_permits_of_a_damaged_batch_from_the_broker() {
+        for durable in [true, false] {
+            let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+            engine.topic = format!("damaged_permits_{}", rand::random::<u32>());
+            engine.options = ConsumerOptions::default()
+                .durable(durable)
+                .with_initial_position(crate::consumer::InitialPosition::Earliest);
+            for batch_size in [3, 30] {
+                let options = crate::ProducerOptions {
+                    batch_size: Some(batch_size),
+                    ..Default::default()
+                };
+                let producer = engine.client.producer().with_topic(&engine.topic);
+                let mut producer = producer.with_options(options).build().await.unwrap();
+                let mut receipts = Vec::new();
+                for _ in 0..batch_size {
+                    receipts.push(producer.send_non_blocking("data").await.unwrap());
+                }
+                futures::future::try_join_all(receipts).await.unwrap();
             }
-            futures::future::try_join_all(receipts).await.unwrap();
+            engine.reconnect_or_report().await.unwrap();
+            let messages = engine.messages_rx.as_mut().unwrap().take(2).collect();
+            let messages = tokio::time::timeout(Duration::from_secs(10), messages).await;
+            engine.received = messages.expect("the broker did not send both batches");
+
+            let mut damaged = engine.received.pop_front().unwrap();
+            damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
+            assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
+
+            // the engine loop takes 30 more for the second batch
+            assert_eq!(engine.remaining_messages, 7, "durable: {durable}");
+            assert!(!engine.reconnect_requested, "durable: {durable}");
         }
-        engine.reconnect_or_report().await.unwrap();
-        let messages = engine.messages_rx.as_mut().unwrap().take(2).collect();
-        let messages = tokio::time::timeout(Duration::from_secs(10), messages).await;
-        engine.received = messages.expect("the broker did not send both batches");
-
-        let mut damaged = engine.received.pop_front().unwrap();
-        damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
-        assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
-
-        // the engine loop takes 30 more for the second batch
-        assert_eq!(engine.remaining_messages, 7);
     }
 
-    /// The application still gets the messages that came before. The broker does not know the reader
+    /// The application still gets the messages that came before. The broker does not know the consumer
     /// any more, and closes the connection if a client asks for the permits of such a consumer.
     #[tokio::test]
     #[cfg(any(
@@ -2151,16 +2156,19 @@ mod tests {
         feature = "tokio-rustls-runtime-aws-lc-rs",
         feature = "tokio-rustls-runtime-ring"
     ))]
-    async fn a_closed_reader_does_not_ask_for_its_permits() {
-        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
-        engine.options.durable = Some(false);
-        engine.messages_rx = None;
+    async fn a_closed_consumer_does_not_ask_for_its_permits() {
+        for durable in [true, false] {
+            let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+            engine.options.durable = Some(durable);
+            engine.messages_rx = None;
 
-        let mut damaged = damaged_batch(0);
-        damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
-        assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
+            let mut damaged = damaged_batch(0);
+            damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
+            assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
 
-        assert!(engine.connection.is_valid());
+            assert!(engine.connection.is_valid(), "durable: {durable}");
+            assert!(!engine.reconnect_requested, "durable: {durable}");
+        }
     }
 
     /// A reader holds batches that wait for room in its receive queue. It subscribes again twice,
