@@ -32,7 +32,7 @@ use crate::{
     error::{ConnectionError, ConsumerError, ProducerError},
     message::{
         proto::{command_ack::ValidationError, command_subscribe::SubType, MessageIdData},
-        Message as RawMessage,
+        DamagedPayload, Message as RawMessage,
     },
     producer::{Message, Producer},
     proto,
@@ -51,7 +51,7 @@ const SYSTEM_PROPERTY_ORIGIN_MESSAGE_ID: &str = "ORIGIN_MESSAGE_ID";
 fn permits_used(message: &RawMessage) -> i64 {
     match &message.payload {
         Some(Ok(payload)) => payload.metadata.num_messages_in_batch.unwrap_or(1) as i64,
-        Some(Err(damaged)) => damaged.permits as i64,
+        Some(Err(damaged)) => damaged.permits.unwrap_or(1) as i64,
         None => 1,
     }
 }
@@ -231,8 +231,8 @@ pub struct ConsumerEngine<Exe: Executor> {
     negative_ack_due_event_pending: Arc<AtomicBool>,
     /// acks (id, cumulative) that could not be sent, re-sent after the next reconnection
     pending_acks: Vec<(MessageIdData, bool)>,
-    /// the broker closed the consumer: reconnect at the next loop iteration, where a failure
-    /// stops the engine
+    /// the broker closed the consumer, or its permits are not known: reconnect at the next loop
+    /// iteration, where a failure stops the engine
     reconnect_requested: bool,
     dead_letter_policy: Option<DeadLetterPolicy>,
     /// created for the first dead letter
@@ -861,7 +861,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
     /// Acks an entry with a wrong checksum, as the other clients do, or the broker could send the
     /// same bytes again and again. The subscription loses the message, or the whole batch.
-    async fn discard_damaged(&mut self, entry_id: MessageIdData) {
+    async fn discard_damaged(&mut self, entry_id: MessageIdData, damaged: DamagedPayload) {
         error!(
             "Wrong checksum in message {}:{}:{}, the application of consumer {} does not get it",
             entry_id.ledger_id,
@@ -883,6 +883,51 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
             // the connection is dead: not in `pending_acks`, for the same reason
             error!("ack error: {:?}", e);
         }
+        if damaged.permits.is_none() {
+            // the broker can be without permits
+            if self.new_subscription_goes_on() {
+                // starts with a full window
+                self.reconnect_requested = true;
+            } else {
+                // on the heap, because the engine needs almost 2 MB of stack in a debug build
+                Box::pin(self.ask_for_permits()).await;
+            }
+        }
+    }
+
+    /// Sets `remaining_messages` to what the broker knows. The messages that come during the request
+    /// make this too low, but then the consumer only holds more messages.
+    async fn ask_for_permits(&mut self) {
+        if self.messages_rx.is_none() {
+            // For example, the application closed the consumer. The broker closes the connection if
+            // it gets this request for a consumer that it does not know.
+            return;
+        }
+        // The broker already took the permits of these, and the engine loop still counts them. This
+        // comes before the request, or it could count messages that the broker sent after it.
+        let waiting: i64 = self.received.iter().map(permits_used).sum();
+        let stats = self.connection.sender().get_consumer_stats(self.id).await;
+        match stats.as_ref().map(|stats| stats.available_permits) {
+            // negative after a batch that is larger than the rest of the window
+            Ok(Some(permits)) => self.remaining_messages = permits as i64 + waiting,
+            _ => {
+                error!(
+                    "The broker did not tell the permits of consumer {}: {stats:?}",
+                    self.debug_format()
+                );
+                // Usually the connection is dead, and the new subscription starts with a full window.
+                // Otherwise, count the batch as a full window.
+                self.remaining_messages -= self.batch_size as i64;
+            }
+        }
+    }
+
+    /// Whether the broker sends everything again that is not acked, after a new subscription. But
+    /// the one of a reader starts at its first position again, which can be after the messages that
+    /// the application did not get yet. And the broker does not store the messages of a
+    /// non-persistent topic.
+    fn new_subscription_goes_on(&self) -> bool {
+        self.options.durable != Some(false) && !self.topic.starts_with("non-persistent://")
     }
 
     /// Records that a message is done, and returns the id to ack on the broker, if any.
@@ -1000,9 +1045,9 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                         message: Some(message),
                         ..
                     },
-                payload: Some(Err(_)),
+                payload: Some(Err(damaged)),
             } => {
-                self.discard_damaged(message.message_id).await;
+                self.discard_damaged(message.message_id, damaged).await;
             }
             RawMessage {
                 command: BaseCommand {
@@ -1386,11 +1431,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
 
         let broker_address = self.client.lookup_topic(&self.topic).await?;
 
-        // The broker sends everything again that is not acked. But the new subscription of a reader
-        // starts at its first position again, which can be after the messages that the application
-        // did not get yet. And the broker does not store the messages of a non-persistent topic.
-        let sent_again =
-            self.options.durable != Some(false) && !self.topic.starts_with("non-persistent://");
+        let sent_again = self.new_subscription_goes_on();
         if sent_again {
             // Only now, so that the application can go on with its messages while no broker has the
             // topic. But before the subscription, or it gets some of them now and then again.
@@ -1781,7 +1822,7 @@ mod tests {
     ))]
     fn damaged_batch(entry_id: u64) -> RawMessage {
         let mut batch = batch_of_three(entry_id);
-        batch.payload = Some(Err(crate::message::DamagedPayload { permits: 3 }));
+        batch.payload = Some(Err(crate::message::DamagedPayload { permits: Some(3) }));
         batch
     }
 
@@ -1903,6 +1944,66 @@ mod tests {
             let stats = crate::test_utils::subscription_stats(&engine.topic, "sub").await;
             assert_eq!(stats["consumers"][0]["availablePermits"], permits);
         }
+    }
+
+    /// The window is 10 messages. The broker sends a batch of 3 and then one of 30, so it has -23
+    /// permits.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_reader_gets_the_permits_of_a_damaged_batch_from_the_broker() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.topic = format!("reader_permits_{}", rand::random::<u32>());
+        engine.options = ConsumerOptions::default()
+            .durable(false)
+            .with_initial_position(crate::consumer::InitialPosition::Earliest);
+        for batch_size in [3, 30] {
+            let options = crate::ProducerOptions {
+                batch_size: Some(batch_size),
+                ..Default::default()
+            };
+            let producer = engine.client.producer().with_topic(&engine.topic);
+            let mut producer = producer.with_options(options).build().await.unwrap();
+            let mut receipts = Vec::new();
+            for _ in 0..batch_size {
+                receipts.push(producer.send_non_blocking("data").await.unwrap());
+            }
+            futures::future::try_join_all(receipts).await.unwrap();
+        }
+        engine.reconnect_or_report().await.unwrap();
+        let messages = engine.messages_rx.as_mut().unwrap().take(2).collect();
+        let messages = tokio::time::timeout(Duration::from_secs(10), messages).await;
+        engine.received = messages.expect("the broker did not send both batches");
+
+        let mut damaged = engine.received.pop_front().unwrap();
+        damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
+        assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
+
+        // the engine loop takes 30 more for the second batch
+        assert_eq!(engine.remaining_messages, 7);
+    }
+
+    /// The application still gets the messages that came before. The broker does not know the reader
+    /// any more, and closes the connection if a client asks for the permits of such a consumer.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_closed_reader_does_not_ask_for_its_permits() {
+        let (mut engine, _rx, _engine_tx, _messages_tx) = idle_engine(10).await;
+        engine.options.durable = Some(false);
+        engine.messages_rx = None;
+
+        let mut damaged = damaged_batch(0);
+        damaged.payload = Some(Err(crate::message::DamagedPayload { permits: None }));
+        assert!(engine.handle_message_opt(Some(damaged)).await.is_none());
+
+        assert!(engine.connection.is_valid());
     }
 
     /// A reader holds batches that wait for room in its receive queue. It subscribes again twice,

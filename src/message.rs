@@ -451,15 +451,20 @@ pub struct Payload {
 /// What is left of the payload of a message with a wrong checksum
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DamagedPayload {
-    /// The flow permits that the broker took for the message: one for each message of a batch. This
-    /// is 1 if the number of messages is damaged too, as far as the client can tell.
-    pub permits: u32,
+    /// The flow permits that the broker took for the message: one for each message of a batch.
+    /// `None` if the number of messages is damaged too, as far as the client can tell.
+    pub permits: Option<u32>,
 }
 
 impl DamagedPayload {
-    fn new(metadata: &[u8], data: &[u8]) -> Self {
-        let permits = BatchMetadata::decode(metadata).ok().and_then(|metadata| {
-            let permits = u32::try_from(metadata.num_messages_in_batch?).ok()?;
+    /// `payload` is the data and the metadata, if the client can tell where they start and end.
+    fn new(payload: Option<(&[u8], &[u8])>) -> Self {
+        let permits = payload.and_then(|(data, metadata)| {
+            let metadata = BatchMetadata::decode(metadata).ok()?;
+            let Some(permits) = metadata.num_messages_in_batch else {
+                return Some(1); // not a batch
+            };
+            let permits = u32::try_from(permits).ok()?;
             // Each message of a batch starts with 4 bytes for a size. The broker has this limit too,
             // for example in Pulsar 5.0.2. Without it, one damaged bit could ask for millions of
             // messages.
@@ -468,9 +473,7 @@ impl DamagedPayload {
                 .contains(&(permits as usize))
                 .then_some(permits)
         });
-        DamagedPayload {
-            permits: permits.unwrap_or(1),
-        }
+        DamagedPayload { permits }
     }
 }
 
@@ -558,8 +561,7 @@ fn decode_payload(
         }));
     }
     // the size of the metadata can be damaged too
-    let (data, metadata) = payload.unwrap_or_default();
-    let damaged = DamagedPayload::new(metadata, data);
+    let damaged = DamagedPayload::new(payload.ok());
     if command.message.is_none() {
         return Err(damaged.into());
     }
@@ -812,20 +814,20 @@ mod tests {
         const PRODUCER_NAME_LENGTH: usize = 11;
         const PRODUCER_NAME: usize = 12;
         for (metadata, damaged_byte, permits) in [
-            (Metadata::default(), CHECKSUM, 1),
-            (batch(3), CHECKSUM, 3),
+            (Metadata::default(), CHECKSUM, Some(1)),
+            (batch(3), CHECKSUM, Some(3)),
             // the metadata is damaged too
-            (batch(3), METADATA_SIZE, 1),
-            (batch(3), PRODUCER_NAME_LENGTH, 1),
+            (batch(3), METADATA_SIZE, None),
+            (batch(3), PRODUCER_NAME_LENGTH, None),
             // the name of the producer is no longer UTF-8
-            (batch(3), PRODUCER_NAME, 3),
+            (batch(3), PRODUCER_NAME, Some(3)),
             // more messages than fit in the 12 bytes of data
-            (batch(4), CHECKSUM, 1),
-            (batch(i32::MAX), CHECKSUM, 1),
-            (batch(0), CHECKSUM, 1),
-            (batch(-3), CHECKSUM, 1),
-            (compressed(100, 400), CHECKSUM, 100),
-            (compressed(101, 400), CHECKSUM, 1),
+            (batch(4), CHECKSUM, None),
+            (batch(i32::MAX), CHECKSUM, None),
+            (batch(0), CHECKSUM, None),
+            (batch(-3), CHECKSUM, None),
+            (compressed(100, 400), CHECKSUM, Some(100)),
+            (compressed(101, 400), CHECKSUM, None),
         ] {
             let case = format!("{metadata:?} with a damaged byte {damaged_byte}");
             let (mut frames, payload) = message_for_a_consumer(metadata, &[0; 12]);

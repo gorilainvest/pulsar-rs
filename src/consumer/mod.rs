@@ -2509,6 +2509,130 @@ mod tests {
         }
     }
 
+    /// The damage is in the size of the metadata, so the client cannot tell how many permits the
+    /// batch used. If the batch is larger than what was left of the window, the broker sends nothing
+    /// until it gets enough new ones.
+    #[tokio::test]
+    #[cfg(any(
+        feature = "tokio-runtime",
+        feature = "tokio-rustls-runtime-aws-lc-rs",
+        feature = "tokio-rustls-runtime-ring"
+    ))]
+    async fn a_damaged_batch_of_unknown_size_does_not_stop_the_consumer() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        /// What the broker does when the consumer asks for its permits
+        #[derive(Clone, Copy, Debug)]
+        enum Stats {
+            Permits,
+            Error,
+            CloseConnection,
+        }
+        let case = |topic: &'static str, durable, batch_size: i32, stats, flows: [u32; 2]| async move {
+            const DAMAGED: u64 = 6;
+            // the permits and the next entry
+            let state = std::sync::Mutex::new((0, 1));
+            let broker = FakeBroker::start(move |_, command| {
+                let (permits, entry_id) = &mut *state.lock().unwrap();
+                if let Some(request) = &command.consumer_stats {
+                    let mut answer = proto::CommandConsumerStatsResponse {
+                        request_id: request.request_id,
+                        ..Default::default()
+                    };
+                    match stats {
+                        Stats::Permits => {
+                            answer.available_permits = Some(i64::from(*permits) as u64);
+                        }
+                        Stats::Error => {
+                            answer.error_code = Some(proto::ServerError::UnknownError as i32);
+                        }
+                        Stats::CloseConnection => return Answer::CloseConnection,
+                    }
+                    let command = proto::BaseCommand {
+                        r#type: proto::base_command::Type::ConsumerStatsResponse as i32,
+                        consumer_stats_response: Some(answer),
+                        ..Default::default()
+                    };
+                    return Answer::Bytes(crate::test_utils::encode(crate::message::Message {
+                        command,
+                        payload: None,
+                    }));
+                }
+                if command.subscribe.is_some() {
+                    // a new subscription starts without permits
+                    *permits = 0;
+                }
+                let Some(flow) = &command.flow else {
+                    return Answer::Usual;
+                };
+                *permits += flow.message_permits as i32;
+                let mut answer = Vec::new();
+                while *permits > 0 {
+                    let batch_size = (*entry_id == DAMAGED).then_some(batch_size);
+                    let mut bytes = entry_on_the_wire(flow.consumer_id, *entry_id, batch_size);
+                    if batch_size.is_some() {
+                        // 4 bytes for the total size, 4 for the size of the command, and the
+                        // command. Then 2 for the magic number, 4 for the checksum and 4 for the
+                        // size of the metadata.
+                        let command_size = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+                        bytes[8 + command_size as usize + 6] ^= 1;
+                    }
+                    answer.extend(bytes);
+                    *permits -= batch_size.unwrap_or(1);
+                    *entry_id += 1;
+                }
+                Answer::Bytes(answer)
+            })
+            .await;
+            let builder = Pulsar::builder(&broker.url, TokioExecutor);
+            let client: Pulsar<_> = builder.build().await.unwrap();
+            let mut consumer = batch_consumer(&client, topic, SubType::Exclusive)
+                .with_options(ConsumerOptions::default().durable(durable))
+                .with_batch_size(10)
+                .build::<TestData>()
+                .await
+                .unwrap();
+
+            let case = format!("{topic}, durable: {durable}, batch of {batch_size}, {stats:?}");
+            let mut last = 0;
+            // more than one window after the batch
+            while last < 20 {
+                let next = recv_within(&mut consumer, DEFAULT_RECV_TIMEOUT).await;
+                let next = next.unwrap_or_else(|_| panic!("{case}: nothing after {last}"));
+                last = next.deserialize().unwrap().msg;
+            }
+            let acks = broker.commands(|c| Some(c.ack.as_ref()?.message_id[0].entry_id));
+            assert_eq!(acks, [(0, DAMAGED)], "{case}");
+            let subscribed = broker.commands(|c| c.subscribe.clone()).len();
+            let asked = broker.commands(|c| c.consumer_stats).len();
+            let counts = match stats {
+                // it subscribes again without a question
+                Stats::Permits if durable && !topic.starts_with("non-persistent") => (2, 0),
+                Stats::Permits | Stats::Error => (1, 1),
+                Stats::CloseConnection => (2, 1),
+            };
+            assert_eq!((subscribed, asked), counts, "{case}");
+            let permits = broker.commands(|c| Some(c.flow.as_ref()?.message_permits));
+            let permits = permits.into_iter().map(|(_, permits)| permits).take(2);
+            assert_eq!(permits.collect::<Vec<_>>(), flows, "{case}");
+        };
+        let non_persistent = "non-persistent://public/default/topic";
+        futures::join!(
+            // a full window for the new subscription
+            case("topic", true, 30, Stats::Permits, [10, 10]),
+            // A reader would start at its first position again, and maybe get the same batch. The
+            // broker has 10 - 5 - 30 permits.
+            case("topic", false, 30, Stats::Permits, [10, 35]),
+            // the broker does not store the messages that come before the new subscription
+            case(non_persistent, true, 30, Stats::Permits, [10, 35]),
+            // the broker has no permits, and three messages wait in the client
+            case("topic", false, 2, Stats::Permits, [10, 7]),
+            // 5 for the messages, 1 and 10 for the batch
+            case("topic", false, 10, Stats::Error, [10, 16]),
+            case("topic", false, 30, Stats::CloseConnection, [10, 10]),
+        );
+    }
+
     #[tokio::test]
     #[cfg(any(
         feature = "tokio-runtime",
