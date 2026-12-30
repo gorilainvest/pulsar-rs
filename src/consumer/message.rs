@@ -70,6 +70,8 @@ impl<T> Message<T> {
     ///
     /// When [`has_base64_encoded_key`](Self::has_base64_encoded_key) is true, this is the
     /// Base64 encoding of the raw key bytes.
+    ///
+    /// U+FFFD is in the place of bytes that are not UTF-8, as in the Java client.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn key(&self) -> Option<String> {
         self.payload.metadata.partition_key.clone()
@@ -84,7 +86,8 @@ impl<T> Message<T> {
     /// Get the raw partition key bytes.
     ///
     /// If the key is Base64-encoded, it is decoded; otherwise the UTF-8 bytes of
-    /// the key string are returned. Returns `Ok(None)` when there is no key.
+    /// the key string (see [`key`](Self::key)) are returned. Returns `Ok(None)` when
+    /// there is no key.
     ///
     /// Returns an error when the key is marked Base64-encoded but decoding fails.
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]

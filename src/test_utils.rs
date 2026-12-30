@@ -250,6 +250,37 @@ pub(crate) fn refusal(request_id: u64, error: crate::proto::ServerError) -> Vec<
     })
 }
 
+/// Like [`encode`], but `TEXT` in the payload becomes `T\xffXT`, which is not UTF-8. The checksum
+/// is right.
+#[cfg(test)]
+#[cfg(any(
+    feature = "tokio-runtime",
+    feature = "tokio-rustls-runtime-aws-lc-rs",
+    feature = "tokio-rustls-runtime-ring"
+))]
+pub(crate) fn encode_with_invalid_texts(message: crate::message::Message) -> Vec<u8> {
+    let mut bytes = encode(message);
+    // 4 bytes for the total size, 4 for the size of the command, and the command. Then 2 for the
+    // magic number and 4 for the checksum.
+    let command_size = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    let (before, checked) = bytes.split_at_mut(8 + command_size + 6);
+    make_texts_invalid(checked);
+    let checksum = crate::message::CRC_CASTAGNOLI.checksum(checked);
+    let checksum_offset = before.len() - 4;
+    before[checksum_offset..].copy_from_slice(&checksum.to_be_bytes());
+    bytes
+}
+
+/// Makes `T\xffXT` of each `TEXT`. The length stays, so encoded metadata stays right.
+#[cfg(test)]
+pub(crate) fn make_texts_invalid(bytes: &mut [u8]) {
+    for start in 0..bytes.len() {
+        if bytes[start..].starts_with(b"TEXT") {
+            bytes[start + 1] = 0xff;
+        }
+    }
+}
+
 /// An answer to a lookup.
 #[cfg(test)]
 pub(crate) fn lookup_answer(

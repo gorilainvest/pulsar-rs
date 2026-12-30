@@ -8,13 +8,19 @@ use nom::{
     number::streaming::{be_u16, be_u32},
     IResult,
 };
-use prost::{self, Message as ImplProtobuf};
+use prost::{
+    self,
+    encoding::{
+        decode_key, decode_varint, encode_key, encode_varint, skip_field, DecodeContext, WireType,
+    },
+    Message as ImplProtobuf,
+};
 
 use self::proto::*;
 pub use self::proto::{BaseCommand, MessageMetadata as Metadata};
 use crate::{connection::RequestKey, error::ConnectionError};
 
-const CRC_CASTAGNOLI: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
+pub(crate) const CRC_CASTAGNOLI: crc::Crc<u32> = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
 
 /// The number before the checksum of a payload. A payload without a checksum does not have it.
 const CHECKSUM_MAGIC: u16 = 0x0e01;
@@ -556,7 +562,7 @@ fn decode_payload(
     if CRC_CASTAGNOLI.checksum(checked) == checksum {
         let (data, metadata) = payload.map_err(decoding_error)?;
         return Ok(Ok(Payload {
-            metadata: Metadata::decode(metadata)?,
+            metadata: decode_metadata(metadata)?,
             data: data.to_vec(),
         }));
     }
@@ -568,6 +574,64 @@ fn decode_payload(
     Ok(Err(damaged))
 }
 
+/// Decodes the metadata of an entry, or of a message in a batch.
+///
+/// Producers in other languages can send any bytes as a text, for example as a key, but `prost`
+/// refuses what is not UTF-8. The broker would send such a message again and again. So the wrong
+/// bytes become U+FFFD, as in the Java client.
+fn decode_metadata<M: ImplProtobuf + Default>(encoded: &[u8]) -> Result<M, prost::DecodeError> {
+    M::decode(encoded).or_else(|error| {
+        let decodes = |field: &[u8]| M::decode(field).is_ok();
+        let replaced = replace_invalid_texts(encoded, &decodes).map_err(|_| error)?;
+        M::decode(&replaced[..])
+    })
+}
+
+/// Replaces the bytes that are not UTF-8 in the texts of an encoded message.
+///
+/// `decodes` tells whether the message can be decoded if this is its only field. So the generated
+/// types tell which fields are texts, and no list of them can differ from the `.proto` file.
+fn replace_invalid_texts(
+    mut message: &[u8],
+    decodes: &dyn Fn(&[u8]) -> bool,
+) -> Result<Vec<u8>, prost::DecodeError> {
+    let mut replaced = Vec::with_capacity(message.len());
+    while !message.is_empty() {
+        let start = message;
+        let (tag, wire_type) = decode_key(&mut message)?;
+        let mut value = message;
+        skip_field(wire_type, tag, &mut message, DecodeContext::default())?;
+        let field = &start[..start.len() - message.len()];
+        if wire_type != WireType::LengthDelimited || decodes(field) {
+            replaced.extend_from_slice(field);
+            continue;
+        }
+
+        let length = decode_varint(&mut value)?;
+        let value = &value[..length as usize];
+        let field_with = |value: &[u8]| {
+            let mut field = Vec::with_capacity(value.len() + 10);
+            encode_key(tag, wire_type, &mut field);
+            encode_varint(value.len() as u64, &mut field);
+            field.extend_from_slice(value);
+            field
+        };
+        // a 0 is a valid text, but no message starts with it, because there is no field 0
+        if decodes(&field_with(&[0])) {
+            let text = String::from_utf8_lossy(value);
+            replaced.extend(field_with(text.as_bytes()));
+        } else if decodes(&field_with(&[])) {
+            // a message, for example a property
+            let message = replace_invalid_texts(value, &|field| decodes(&field_with(field)))?;
+            replaced.extend(field_with(&message));
+        } else {
+            // a number cannot have this wire type
+            replaced.extend_from_slice(field);
+        }
+    }
+    Ok(replaced)
+}
+
 pub(crate) struct BatchedMessage {
     pub metadata: SingleMessageMetadata,
     pub payload: Vec<u8>,
@@ -577,7 +641,10 @@ pub(crate) struct BatchedMessage {
 fn batched_message(i: &[u8]) -> IResult<&[u8], BatchedMessage> {
     let (i, metadata_size) = be_u32(i)?;
     let (i, metadata) = verify(
-        map_res(take(metadata_size), SingleMessageMetadata::decode),
+        map_res(
+            take(metadata_size),
+            decode_metadata::<SingleMessageMetadata>,
+        ),
         // payload_size is defined as i32 in protobuf
         |metadata| metadata.payload_size >= 0,
     )(i)?;
@@ -655,19 +722,21 @@ impl From<prost::DecodeError> for ConnectionError {
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;
+    use prost::Message as _;
     use tokio_util::codec::{Decoder, Encoder};
 
-    use super::CRC_CASTAGNOLI;
+    use super::{decode_metadata, replace_invalid_texts, CRC_CASTAGNOLI};
     use crate::{
         connection::RequestKey,
         error::ConnectionError,
         message::{
             proto::{
                 BaseCommand, CommandMessage, CommandSend, CommandSendError, CompressionType,
-                ServerError,
+                EncryptionKeys, KeyValue, ServerError, SingleMessageMetadata,
             },
             Codec, DamagedPayload, Message, Metadata, Payload,
         },
+        test_utils::make_texts_invalid,
     };
 
     #[test]
@@ -881,5 +950,108 @@ mod tests {
         Codec.encode(message, &mut frame).unwrap();
         *frame.last_mut().unwrap() ^= 1;
         assert!(decode(&mut frame).is_err());
+    }
+
+    fn property(key: &str, value: &str) -> KeyValue {
+        KeyValue {
+            key: key.to_string(),
+            value: value.to_string(),
+        }
+    }
+
+    /// Metadata with `text` in all texts, and `bytes` in fields that can have any bytes.
+    fn metadata_with(text: &str, bytes: &[u8]) -> Metadata {
+        Metadata {
+            producer_name: text.to_string(),
+            sequence_id: 1,
+            publish_time: 2,
+            properties: vec![
+                property(text, "value"),
+                property("key", "value"),
+                property("key", text),
+            ],
+            replicated_from: Some(text.to_string()),
+            partition_key: Some(text.to_string()),
+            replicate_to: vec![text.to_string(), "cluster".to_string(), text.to_string()],
+            num_messages_in_batch: Some(3),
+            encryption_keys: vec![EncryptionKeys {
+                key: text.to_string(),
+                value: bytes.to_vec(),
+                metadata: vec![property(text, text)],
+            }],
+            encryption_algo: Some(text.to_string()),
+            ordering_key: Some(bytes.to_vec()),
+            uuid: Some(text.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_the_wrong_bytes_of_a_text_are_replaced() {
+        // U+FFFD has three bytes: with it, the size of a property or of the text itself needs one
+        // more byte
+        for rest in ["", &"x".repeat(113), &"x".repeat(122)] {
+            let sent = format!("TEXT{rest}");
+            let text = format!("T\u{fffd}XT{rest}");
+            let bytes = [b"T\xffXT", rest.as_bytes()].concat();
+
+            let mut encoded = metadata_with(&sent, sent.as_bytes()).encode_to_vec();
+            make_texts_invalid(&mut encoded);
+            let decoded = decode_metadata::<Metadata>(&encoded).unwrap();
+            assert_eq!(decoded, metadata_with(&text, &bytes));
+
+            let in_batch = |text: &str, bytes: &[u8]| SingleMessageMetadata {
+                properties: vec![property("key", "value"), property(text, text)],
+                partition_key: Some(text.to_string()),
+                payload_size: 4,
+                ordering_key: Some(bytes.to_vec()),
+                ..Default::default()
+            };
+            let mut encoded = in_batch(&sent, sent.as_bytes()).encode_to_vec();
+            make_texts_invalid(&mut encoded);
+            let decoded = decode_metadata::<SingleMessageMetadata>(&encoded).unwrap();
+            assert_eq!(decoded, in_batch(&text, &bytes));
+        }
+    }
+
+    #[test]
+    fn a_character_that_is_cut_is_replaced() {
+        // the first byte of a character with two
+        let encoded = [0x12, 1, 0xc3, 0x18, 4];
+        let metadata = decode_metadata::<SingleMessageMetadata>(&encoded).unwrap();
+        assert_eq!(metadata.partition_key.as_deref(), Some("\u{fffd}"));
+        assert_eq!(metadata.payload_size, 4);
+    }
+
+    #[test]
+    fn cut_metadata_is_an_error_also_with_invalid_texts() {
+        let encoded = metadata_with("TEXT", b"TEXT").encode_to_vec();
+        let mut with_invalid_texts = encoded.clone();
+        make_texts_invalid(&mut with_invalid_texts);
+        for end in 0..encoded.len() {
+            let whole_fields = Metadata::decode(&encoded[..end]).is_ok();
+            let decoded = decode_metadata::<Metadata>(&with_invalid_texts[..end]);
+            assert_eq!(decoded.is_ok(), whole_fields, "the first {end} bytes");
+        }
+    }
+
+    /// Or the depth of the search would have no limit.
+    #[test]
+    fn only_fields_with_a_message_are_searched_for_texts() {
+        // `sequence_id` is a number, but this one has the wire type of a text
+        let mut encoded = Vec::new();
+        for _ in 0..20 {
+            encoded = [&[0x12, encoded.len() as u8], &encoded[..]].concat();
+        }
+        assert!(decode_metadata::<Metadata>(&encoded).is_err());
+
+        let attempts = std::cell::Cell::new(0);
+        let decodes = |field: &[u8]| {
+            attempts.set(attempts.get() + 1);
+            Metadata::decode(field).is_ok()
+        };
+        let replaced = replace_invalid_texts(&encoded, &decodes).unwrap();
+        assert_eq!(replaced, encoded);
+        assert_eq!(attempts.get(), 3);
     }
 }
