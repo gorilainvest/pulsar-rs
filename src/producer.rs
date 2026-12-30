@@ -1265,9 +1265,16 @@ impl<Exe: Executor> ProducerConnection<Exe> {
                 // connection broken when it expires; a resend gets what is left before the
                 // deadline.
                 let result = if resent {
-                    match this.wait_until(receipt, deadline).await {
+                    pin_mut!(receipt);
+                    match this.wait_until(receipt.as_mut(), deadline).await {
                         Some(result) => result,
-                        None => return this.expire(sequence_id),
+                        None => {
+                            this.expire(sequence_id);
+                            // without a receipt in the usual time, this connection is broken too,
+                            // and the producer must leave it
+                            let _ = receipt.await;
+                            return;
+                        }
                     }
                 } else {
                     receipt.await
@@ -3654,5 +3661,85 @@ pub(crate) mod tests {
             };
             assert_eq!(creations, 1, "same connection: {same_connection}");
         }
+    }
+
+    /// After a reconnection, the new connection hangs while the producer sends its messages again.
+    /// They expire, and nobody waits for a receipt on this connection any more. But it is still
+    /// broken, so the producer must leave it.
+    #[tokio::test]
+    async fn a_producer_leaves_a_connection_whose_queue_stays_full() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        let broker = FakeBroker::start(|connection, command| {
+            if connection == 1 && command.producer.is_some() {
+                // the first ping gets its answer, or it closes the connection after its timeout
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            match command.send {
+                Some(_) if connection == 0 => Answer::Bytes(Vec::new()),
+                Some(_) if connection == 1 => Answer::StopReading,
+                _ => Answer::Usual,
+            }
+        })
+        .await;
+        let mut producer = producer_with_a_short_queue(&broker, Duration::from_secs(1)).await;
+
+        let first = producer.send_non_blocking("0").await.unwrap();
+        // the others are still pending when this one times out
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut receipts = Vec::new();
+        for i in 1..6 {
+            let message = if i == 2 { large_message() } else { "x".into() };
+            receipts.push(producer.send_non_blocking(message).await.unwrap());
+        }
+        assert!(is_timeout(&soon(first).await.unwrap_err()));
+        let last = producer.send_non_blocking("6");
+        let (last, _) = soon(future::join(last, future::join_all(receipts))).await;
+        assert!(is_timeout(&last.err().unwrap()));
+
+        for _ in 0..5 {
+            let sent = async { producer.send_non_blocking("x").await?.await };
+            match soon(sent).await {
+                Ok(_) => return,
+                Err(error) => assert!(is_timeout(&error), "{error:?}"),
+            }
+        }
+        panic!("the producer stays on the connection that hangs");
+    }
+
+    /// The connection hangs, and a consumer on it notices that first.
+    #[tokio::test]
+    async fn a_producer_leaves_a_broken_connection_that_a_consumer_noticed_first() {
+        use crate::test_utils::{Answer, FakeBroker};
+
+        // the consumer reads the error of the connection only if it can log it
+        let _result = log::set_logger(&TEST_LOGGER);
+        log::set_max_level(LevelFilter::Error);
+
+        let broker = FakeBroker::start(|connection, command| match command.send {
+            Some(_) if connection == 0 => Answer::StopReading,
+            _ => Answer::Usual,
+        })
+        .await;
+        let pulsar = Pulsar::builder(&broker.url, TokioExecutor)
+            .with_operation_retry_options(crate::OperationRetryOptions {
+                operation_timeout: Duration::from_secs(3),
+                ..Default::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        let builder = pulsar.consumer().with_topic("topic");
+        let _consumer: crate::Consumer<Vec<u8>, _> =
+            builder.with_subscription("sub").build().await.unwrap();
+        let mut producer = pulsar.producer().with_topic("topic").build().await.unwrap();
+        wait_for_command(&broker, |c| c.ping).await;
+
+        let first = producer.send_non_blocking("0").await.unwrap();
+        assert!(is_timeout(&soon(first).await.unwrap_err()));
+        // the consumer looks at the connection each second
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let second = async { producer.send_non_blocking("1").await?.await };
+        soon(second).await.expect("still on the broken connection");
     }
 }

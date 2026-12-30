@@ -493,7 +493,7 @@ impl<Exe: Executor> ConsumerEngine<Exe> {
                 error!(
                     "Consumer: connection {} is not valid: {:?}",
                     self.connection.id(),
-                    self.connection.error()
+                    self.connection.last_error()
                 );
                 Box::pin(self.reconnect_or_report()).await?;
             } else if self.reconnect_requested {

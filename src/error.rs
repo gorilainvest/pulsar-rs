@@ -697,6 +697,14 @@ impl SharedError {
         error
     }
 
+    pub fn last(&self) -> Option<ConnectionError> {
+        self.error
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(ConnectionError::copy)
+    }
+
     #[cfg_attr(feature = "telemetry", tracing::instrument(skip_all))]
     pub fn set(&self, error: ConnectionError) {
         let mut lock = self.error.lock().unwrap();
